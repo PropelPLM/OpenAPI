@@ -1820,20 +1820,20 @@ paths:
         - `lifecyclePhase` — the phase of its branch category's lifecycle that the baseline is in;
           null for a baseline cut when its branch had no lifecycle.
         - `released` and `releasedAt` — whether an approved change has released the baseline, and
-          when it was last released. `released` is never null. Entering an obsolete phase clears
-          `released` and keeps `releasedAt`; a baseline already released keeps its `releasedAt`
-          when it moves to another phase that is not obsolete.
-        - `phaseEnteredAt` — when the baseline entered the phase it is in. Never null: a baseline no
-          change has moved has been in its phase since it was cut. On a baseline that is no longer
-          released, with `releasedAt`, it says when it was released and, until it moves again, when it
-          left released.
-        - `pendingChangeId` — the open change the baseline is on. It counts only while the change is
-          neither closed nor cancelled and the baseline is one of its affected baselines with the
-          outcome Proposed, Applied or Reversed; otherwise the field is null, as it is when the
-          baseline is on no change.
+          when it was released. `released` is never null. Every move a change applies releases the
+          baseline, an obsolete phase included, and a baseline already released keeps its
+          `releasedAt`; only an unrelease of the change that moved it restores the state it had
+          before.
+        - `phaseEnteredAt` — when the baseline entered the phase it is in: the approval of the change
+          that moved it there. Never null: a baseline no change has moved has been in its phase since
+          it was cut.
+        - `pendingChangeId` — the open change the baseline is on, awaiting that change's approval. It
+          counts only while the change is neither closed nor cancelled and the baseline is one of its
+          affected baselines with the outcome Proposed or Unreleased; otherwise the field is null, as
+          it is when the baseline is on no change. The approval frees the baseline, so a baseline the
+          change has already moved reads null.
         - `pendingFromPhase` and `pendingToPhase` — the phases that change moves the baseline from
-          and to, by name. Both null when `pendingChangeId` is. An applied move still shows while
-          its change is open.
+          and to, by name. Both null when `pendingChangeId` is.
 
         A baseline's phase moves through a configuration change (`Change__c`), never through this
         API.
@@ -4077,39 +4077,37 @@ components:
           type: boolean
           description: |
             Whether an approved change has released the baseline. Never null: a baseline never
-            released is `false`. Entering an obsolete phase clears it.
+            released is `false`. Every move a change applies releases the baseline, an obsolete phase
+            included; only an unrelease of that change restores the state the baseline had before.
         releasedAt:
           type: [string, 'null']
           format: date-time
           description: |
-            When the baseline was last released. Null for a baseline never released. A baseline
-            already released keeps this time when it moves to another phase that is not obsolete,
-            and keeps it when an obsolete phase clears `released`; it is stamped again only when the
-            baseline is released from the unreleased state.
+            When the baseline was released. Null for a baseline never released. A baseline already
+            released keeps this time when a later change moves it, into an obsolete phase too; an
+            unrelease of the change that released it restores the time it had before.
         phaseEnteredAt:
           type: string
           format: date-time
           description: |
             When the baseline entered the phase it is in: the approval of the change that moved it
-            there. Never null: a baseline no change has moved reads the time it was cut. On a
-            baseline that an obsolete phase has cleared `released` on, it is when it left released
-            until the baseline moves again, while `releasedAt` keeps when it was released. A reversal of the change restores the
-            time the baseline had before.
+            there. Never null: a baseline no change has moved reads the time it was cut. An unrelease
+            of the change restores the time the baseline had before.
         pendingChangeId:
           oneOf: [{ $ref: '#/components/schemas/SalesforceId' }, { type: 'null' }]
           description: |
-            The open change (`Change__c`) the baseline is on. It counts only while the baseline is
-            one of the change's affected baselines with the outcome Proposed, Applied or Reversed
-            and the change is neither closed nor cancelled. Null when it is on no change, when the
-            change it names has been closed or cancelled, and when no such affected baseline backs
-            it (each counts as none).
+            The open change (`Change__c`) the baseline is on, awaiting that change's approval. It
+            counts only while the baseline is one of the change's affected baselines with the outcome
+            Proposed or Unreleased and the change is neither closed nor cancelled. Null when it is on
+            no change, when the change it names has been closed or cancelled, when that change has
+            approved the move (an approval frees the baseline), and when no such affected baseline
+            backs it (each counts as none).
         pendingFromPhase:
           type: [string, 'null']
           description: |
             The phase the pending change moves the baseline from, by name, as its affected
             baseline records it. Null when `pendingChangeId` is null, and when that affected
-            baseline names no phase. An applied move still shows while its change is open, so the
-            read says which change moved the baseline.
+            baseline names no phase.
           examples: ['Initial']
         pendingToPhase:
           type: [string, 'null']
