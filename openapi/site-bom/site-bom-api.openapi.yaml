@@ -271,8 +271,8 @@ tags:
   - name: Baselines
     description: |
       Recording and replaying a configuration. A baseline stores a log position and re-resolves on read.
-      It also carries its standing in its branch's lifecycle: its phase, whether it is released, and
-      the open change it is on.
+      It also carries its standing in its branch's lifecycle: its phase, which is its whole status,
+      and the open change it is on.
   - name: Pull
     description: |
       Reconciling a Site BOM branch against a newer version of the eBOM source it inherits from —
@@ -1662,8 +1662,8 @@ paths:
         There is no draft-baseline state and no lock step. Every field that defines what a baseline
         resolves to (its branch, its log position and timepoint, its source acceptance, its stored
         counts, its label and its owner) refuses any update, and every hard delete is refused too.
-        Only the baseline's standing in its lifecycle changes after the cut: its phase, whether it is
-        released and since when, and the open change it is on. Configuration management alone writes
+        Only the baseline's standing in its lifecycle changes after the cut: its phase and when it
+        entered it, and the open change it is on. Configuration management alone writes
         those; a direct write of any of them is refused with `409 IMMUTABLE_FIELD`, as a change to a
         defining field is.
 
@@ -1815,27 +1815,34 @@ paths:
 
         ## The baseline's standing in its lifecycle
 
-        Every page carries the baseline's phase and released state, read from the baseline:
+        Every page carries the baseline's phase, read from the baseline. The phase is the baseline's
+        whole status: a baseline has no released flag or release time, and each organisation decides
+        what its phases mean.
 
         - `lifecyclePhase` — the phase of its branch category's lifecycle that the baseline is in;
           null for a baseline cut when its branch had no lifecycle.
-        - `released` and `releasedAt` — whether an approved change has released the baseline, and
-          when it was last released. `released` is never null. Entering an obsolete phase clears
-          `released` and keeps `releasedAt`; a baseline already released keeps its `releasedAt`
-          when it moves to another phase that is not obsolete.
-        - `pendingChangeId` — the open change the baseline is on. A change that has been closed or
-          cancelled counts as no change, so the field is null then, as it is when the baseline is
-          on no change.
+        - `phaseEnteredAt` — when the baseline entered the phase it is in: the approval of the change
+          that moved it there, whatever phase that is. Never null: a baseline no change has moved has
+          been in its phase since it was cut. When a change that moved the baseline is reversed, the
+          time the baseline had before comes back with its earlier phase.
+        - `pendingChangeId` — the open change the baseline is on, awaiting that change's approval. It
+          counts only while the change is neither closed nor cancelled and the baseline is one of its
+          affected baselines with the outcome Proposed; otherwise the field is null, as it is when the
+          baseline is on no change. The approval frees the baseline, so a baseline the change has
+          already moved reads null; reversing the change sets its affected baseline back to Proposed
+          and puts the baseline on the change again until the next approval.
+        - `pendingFromPhase` and `pendingToPhase` — the phases that change moves the baseline from
+          and to, by name. Both null when `pendingChangeId` is.
 
         A baseline's phase moves through a configuration change (`Change__c`), never through this
         API.
 
-        ## What a released baseline guarantees
+        ## What an approved baseline guarantees
 
         A baseline is frozen when it is cut, and is read from its freeze once the freeze is
         complete; until then it is resolved again at its stored position, which gives the same rows.
-        A baseline can join a configuration change only once its freeze is complete, so a released
-        baseline shows the content its approvers signed off, on every later read. Display data is
+        A baseline can join a configuration change only once its freeze is complete, so a baseline
+        that an approved change moved shows the content its approvers signed off, on every later read. Display data is
         read live: an item's number, name and description and a revision's label show their current
         values, as they do on a released eBOM revision.
 
@@ -4040,7 +4047,8 @@ components:
     BaselineTree:
       type: object
       required: [baselineId, resolutionTimePoint, snapshot, parentRowKey, rows, warnings, page,
-                 lifecyclePhase, released, releasedAt, pendingChangeId]
+                 lifecyclePhase, phaseEnteredAt, pendingChangeId,
+                 pendingFromPhase, pendingToPhase]
       properties:
         baselineId: { $ref: '#/components/schemas/SalesforceId' }
         label: { type: string }
@@ -4062,26 +4070,38 @@ components:
           description: |
             The phase of its branch category's lifecycle that the baseline is in, by name. Null for a
             baseline cut when its branch had no lifecycle; such a baseline never gains a phase. The
-            same on every page.
+            same on every page. The phase is the baseline's whole status: there is no released flag
+            or release time, and a phase named Released has no meaning of its own here.
           examples: ['Released']
-        released:
-          type: boolean
-          description: |
-            Whether an approved change has released the baseline. Never null: a baseline never
-            released is `false`. Entering an obsolete phase clears it.
-        releasedAt:
-          type: [string, 'null']
+        phaseEnteredAt:
+          type: string
           format: date-time
           description: |
-            When the baseline was last released. Null for a baseline never released. A baseline
-            already released keeps this time when it moves to another phase that is not obsolete,
-            and keeps it when an obsolete phase clears `released`; it is stamped again only when the
-            baseline is released from the unreleased state.
+            When the baseline entered the phase it is in: the approval of the change that moved it
+            there, whatever phase that is. Never null: a baseline no change has moved reads the time
+            it was cut. Reversing the change restores the time the baseline had before.
         pendingChangeId:
           oneOf: [{ $ref: '#/components/schemas/SalesforceId' }, { type: 'null' }]
           description: |
-            The open change (`Change__c`) the baseline is on. Null when it is on no change, and when
-            the change it names has been closed or cancelled (such a change counts as none).
+            The open change (`Change__c`) the baseline is on, awaiting that change's approval. It
+            counts only while the baseline is one of the change's affected baselines with the outcome
+            Proposed and the change is neither closed nor cancelled. Null when it is on
+            no change, when the change it names has been closed or cancelled, when that change has
+            approved the move (an approval frees the baseline), and when no such affected baseline
+            backs it (each counts as none).
+        pendingFromPhase:
+          type: [string, 'null']
+          description: |
+            The phase the pending change moves the baseline from, by name, as its affected
+            baseline records it. Null when `pendingChangeId` is null, and when that affected
+            baseline names no phase.
+          examples: ['Initial']
+        pendingToPhase:
+          type: [string, 'null']
+          description: |
+            The phase the pending change moves the baseline to, by name. Null when
+            `pendingChangeId` is null, and when that affected baseline names no phase.
+          examples: ['Released']
         rows:
           type: array
           description: |
@@ -5106,17 +5126,26 @@ components:
               Site BOM, branch, source, source acceptance and baseline records against direct
               DML — a hard delete of one of those records, or a change to a field that may not
               change — not by a REST route. No operation in this API deletes such a record or
-              changes such a field. The branch's own log rows have no such guard yet; the API
+              changes such a field. `IMMUTABLE_FIELD` also answers the guard on affected
+              baselines (`Affected_Baseline__c`, a baseline's place on a configuration change),
+              which refuses a direct insert, update, delete or undelete of one; no route of this
+              version writes them. The branch's own log rows have no such guard yet; the API
               never deletes or edits them.
             - `PROVENANCE_INVALID` is raised only by a baseline cut of a branch with more than one
               source, which this version cannot create.
+            - `BASELINE_ON_OPEN_CHANGE` (409), `TRANSITION_NOT_ALLOWED` (422) and
+              `CHANGE_TOO_LARGE` (422) are raised when baselines are added to a configuration
+              change, which no route of this version does: a baseline is already on another open
+              change; a baseline phase move that its lifecycle or its change does not allow; and a
+              change that would hold more than 1,000 baselines.
           enum:
             [CLAIM_REQUIRED, ALREADY_CLAIMED, ALREADY_EXCLUDED, NOT_EXCLUDED, NOT_SUPPLIED, NO_CLAIM,
              HARD_DELETE_BLOCKED, IMMUTABLE_FIELD, NOT_RELEASED, STALE_REVISION, CONCURRENT_WRITE,
-             ALREADY_PRESENT,
+             ALREADY_PRESENT, BASELINE_ON_OPEN_CHANGE,
              CANDIDATE_NOT_NEWER, DISPOSITION_REQUIRED, CYCLE_DETECTED, EBOM_CYCLE,
              PARENT_NOT_IN_BRANCH, UNSUPPORTED_CI_TYPE, PROVENANCE_INVALID, CANDIDATE_ROOT_MISMATCH,
              AMBIGUOUS_CORRELATION, REVISION_ITEM_MISMATCH, REVISION_CHOICE_REQUIRED,
+             TRANSITION_NOT_ALLOWED, CHANGE_TOO_LARGE,
              BATCH_TOO_LARGE, STRUCTURE_TOO_LARGE, ASOF_IN_FUTURE, ASOF_INVALID, NOT_EDITABLE,
              INVALID_REQUEST, NOT_FOUND, FORBIDDEN, FEATURE_NOT_ENABLED, INTERNAL_ERROR]
           examples: ['NOT_RELEASED']
@@ -6600,9 +6629,10 @@ components:
         parentRowKey: null
         compareTarget: null
         lifecyclePhase: Released
-        released: true
-        releasedAt: '2026-04-20T16:05:00.000Z'
+        phaseEnteredAt: '2026-04-20T16:05:00.000Z'
         pendingChangeId: null
+        pendingFromPhase: null
+        pendingToPhase: null
         rows:
           - rowKey: a0Bg8000000Ab10
             parentRowKey: null
@@ -6654,9 +6684,10 @@ components:
         parentRowKey: null
         compareTarget: null
         lifecyclePhase: Released
-        released: true
-        releasedAt: '2026-04-20T16:05:00.000Z'
+        phaseEnteredAt: '2026-04-20T16:05:00.000Z'
         pendingChangeId: null
+        pendingFromPhase: null
+        pendingToPhase: null
         rows:
           - rowKey: a0Bg8000000Ab10
             parentRowKey: null
