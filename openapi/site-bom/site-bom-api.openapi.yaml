@@ -167,6 +167,14 @@ info:
     cannot be changed."* A branch the caller cannot see at all answers `404 NOT_FOUND`, the same as
     one that does not exist. A `403` body never names the object that was denied.
 
+    Record access is also checked through the Site BOM. In an org where Site BOMs can be shared
+    (the Site BOM object's organization-wide default is not Public Read/Write), a branch, its
+    sources and its baselines are never more open than their Site BOM: a caller who cannot read the
+    Site BOM gets `404 NOT_FOUND` for every path under it, a comparison with a source side included,
+    and a caller who can read it but not edit it gets the `403` edit refusal above on a write. This
+    holds even while the branch, source or baselines still carry a share the Site BOM no longer
+    backs.
+
     These two write refusals put their reason in parentheses after the general `FORBIDDEN` text,
     so the whole message reads *"You do not have permission to perform this action. (You do not
     have edit access to this configuration, so it cannot be changed.)"*. Match on the reason, not
