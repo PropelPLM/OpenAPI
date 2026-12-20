@@ -182,6 +182,74 @@ info:
 
     ---
 
+    ## Lines a reader cannot see
+
+    A Site BOM is one configuration whoever reads it. Its structure is resolved, compared and
+    stored the same way for every caller, and what the caller may see is applied only when the
+    response is built. The Site BOM hides what the eBOM hides. For a caller who can see every line,
+    nothing below changes a response except the new fields, which then read `false`.
+
+    - **A line is hidden, with everything beneath it,** when the caller cannot see its
+      `Assembly__c` record or its part (`Item__c`). A line the branch added has no `Assembly__c`
+      record, so only its part decides. A record that has been deleted is not hidden: its row is
+      still shown, with a blank item number where the item was deleted.
+    - **A hidden line is left out of every response:** the tree reads (branch, source and
+      baseline, including a redline's `removed` rows), the flattened views, the findings, a
+      comparison, a pull preview and a pull commit's `applied[]`. A warning or finding that names
+      only items on hidden lines is left out too, because its ids would show that the line is
+      there.
+    - **`hasHiddenLines` says that something was left out.** The tree reads, the flattened views,
+      a comparison and a pull preview carry it. It is always present, and `true` when at least one
+      line anywhere in the configuration was left out, not only on the page returned. It gives no
+      count and no position. The findings and `applied[]` carry no such field: the findings are
+      read beside a tree, and `applied[]` echoes a preview, and both of those carry it.
+    - **A hidden root hides the whole tree.** Every line hangs from the root, so a caller who
+      cannot see the root item gets `200` with the tree's header (such as `asOf` and
+      `rootRevisionId`), no rows and `hasHiddenLines: true`, not `404`. A comparison side or a pull's source version
+      whose root the caller cannot see carries `rootItemRedacted: true`, and its root item number
+      and revision label are blank.
+    - **Pages, totals and summaries follow what the caller sees,** as the eBOM's do. A page holds
+      only rows the caller sees; a flattened line's `totalQuantity` and `occurrences` count only
+      the occurrences the caller sees; a comparison's `summary` and `identical`, and a pull
+      preview's `summary`, count only the entries the caller gets. So a caller whose visible lines
+      are the same on both sides of a comparison gets `identical: true` with
+      `hasHiddenLines: true`.
+    - **What describes the configuration is the same for everyone.** Entry kinds, `entryId`s,
+      decision tiers, `availableActions`, a pull preview's `hasChanges`, `diffFingerprint` and
+      `previewId`, and the counts a baseline cut stores, are computed over the whole configuration,
+      so a commit is checked against the same diff whoever previewed it.
+    - **Row keys and breadcrumbs run through what the caller sees.** Where a subassembly is
+      supplied both by a hidden line and by a visible one, a comparison or pull preview entry's
+      `target.rowKey` names its first occurrence the caller sees, and `target.path` runs through
+      visible parts only.
+    - **A hidden line cannot be acted on.** A delta operation addressed to a hidden line, or to a
+      row that renders only beneath one, answers `NOT_FOUND`, exactly as for a line that does not
+      exist; so does an `add` directly beneath a root the caller cannot see. An `add` beneath a part
+      that only hidden lines supply answers `PARENT_NOT_IN_BRANCH`, as beneath a part the branch
+      does not hold. Every other refusal is decided over the whole configuration, so it is the same
+      for every caller. A pull commit that leaves a `claim-orphaned` entry on a hidden line
+      undecided is refused `409 DISPOSITION_REQUIRED` with a fixed message that names no entry,
+      line or item: someone who can see that line must commit the pull.
+    - **Quantity and find number follow field-level security.** For a caller without field Read
+      on `Assembly__c.Quantity__c` or `Assembly__c.Find_Number__c`, `quantity` and `findNumber` are
+      null wherever a line carries them (a tree row, a comparison or pull preview entry's state, and
+      the keys of a redline's `oldValues`), and so is a flattened line's `totalQuantity` without
+      Read on `Quantity__c`. Rows then sort as if the value were blank, before paging. Entry kinds
+      and `diffFingerprint` still use the stored values. The other line values in `fields` already
+      follow field-level security.
+    - **Object access the hiding needs.** Every read that resolves a structure needs object Read on
+      `Item__c`, and every read that lists lines, and a delta batch with operations, also needs
+      object Read on `Assembly__c`. Without either, the request is refused `403 FORBIDDEN` before
+      anything is shown. Every core Propel permission set grants Read on `Assembly__c`. A caller
+      without object Read on `Item_Revision__c` gets blank revision labels, and
+      `rootItemRedacted: true` on a comparison side or source version even when they can see the
+      root item.
+    - **The size limit counts hidden lines.** Whether a request is refused
+      `413 STRUCTURE_TOO_LARGE` is decided over the whole configuration, hidden lines included, so
+      it does not depend on who sends it.
+
+    ---
+
     ## Paging, row identity and snapshots
 
     No read in this API returns a whole configuration in one response. Every structure read and
@@ -503,7 +571,16 @@ paths:
           `Item__c.Description__c`, `childItemName` is returned null rather than failing the read.
           The other display fields come from fields that field-level security cannot hide (the
           item's `Name`, and the revision's required `Revision__c` and master-detail
-          `Master_Item__c`), so they are blank only on a row whose record the caller cannot see.
+          `Master_Item__c`). A row whose part the caller cannot see is not returned at all (next
+          bullet), so the revision label is blank only for a caller without object Read on
+          `Item_Revision__c`.
+        - **Lines the caller cannot see are left out,** each with everything beneath it, and
+          `hasHiddenLines` is then `true`: see [Lines a reader cannot see](#section/Lines-a-reader-cannot-see).
+          A page holds only rows the caller sees, and `warnings` leaves out a warning that names
+          only items on hidden lines. A caller who cannot see the root item gets this `200` with no
+          rows and `hasHiddenLines: true`, not `404`. With `compare=`, a `removed` row on a line
+          the caller cannot see is left out too, and a quantity or find number the caller cannot
+          read is null in `oldValues`.
         - **Unreachable rows are dropped.** A delta can name a parent item that is not in the tree —
           a subassembly whose item had nothing released at T_R drops out, and a claim beneath it
           survives the overlay as a row with an absent parent. This read walks down from the root and
@@ -764,6 +841,10 @@ paths:
         - **Only what the configuration contains** is counted. An excluded row, and everything its
           exclusion prunes, adds nothing. Read-only `nested` rows count: they are real structure.
         - The root item is not a line; it is the thing being built.
+        - **Only what the caller sees is counted.** The occurrences on a line the caller cannot
+          see, and everything beneath it, add nothing, and `hasHiddenLines` is then `true`, as in
+          the eBOM's own flattened view (see
+          [Lines a reader cannot see](#section/Lines-a-reader-cannot-see)).
 
         For a Site BOM with no branch edits, the lines equal the eBOM grid's flattened view of the same
         root revision at the same time.
@@ -895,6 +976,11 @@ paths:
 
         `MIXED_REVISION` findings come first, then the row warnings in tree order. Paged by `limit`
         (default 200) and `cursor`; an empty `findings` is the healthy answer.
+
+        A finding on a line the caller cannot see, or one that names only items on such lines, is
+        left out, because its ids would show that the line is there. The findings carry no
+        `hasHiddenLines`; the tree read beside them does (see
+        [Lines a reader cannot see](#section/Lines-a-reader-cannot-see)).
 
         Like the [flattened view](#operation/getBranchFlattened), this is a whole-configuration
         output: `200` today, and possibly `202 Accepted` + `jobId` for a very large configuration
@@ -1268,6 +1354,15 @@ paths:
         `quantity` and `findNumber` aliases included. The configuration management permission
         sets grant Read on `Assembly__c` and its fields, not Edit, so a user who edits Site BOM
         values also needs field Edit from a core Propel permission set.
+
+        A batch with operations also needs object Read on `Item__c` and `Assembly__c`, to tell
+        which lines the caller can see; without either it is refused `403 FORBIDDEN`. An operation
+        addressed to a line the caller cannot see, or to a row that renders only beneath one,
+        answers `NOT_FOUND`, exactly as for a line that does not exist, and so does an `add` whose
+        `parentItemId` is a root item the caller cannot see. An `add` beneath a part that only
+        lines hidden from the caller supply answers `PARENT_NOT_IN_BRANCH`. Every other refusal is
+        decided over the whole configuration, so it is the same for every caller (see
+        [Lines a reader cannot see](#section/Lines-a-reader-cannot-see)).
       parameters:
         - $ref: '#/components/parameters/BranchId'
       requestBody:
@@ -1530,7 +1625,7 @@ paths:
             | code | Cause |
             |---|---|
             | `CYCLE_DETECTED` | the requested edge would make a child an ancestor of its own parent |
-            | `PARENT_NOT_IN_BRANCH` | `add` targeted a parent that is not part of this configuration |
+            | `PARENT_NOT_IN_BRANCH` | `add` targeted a parent that is not part of this configuration, or one that only lines the caller cannot see supply |
             | `EBOM_CYCLE` | the source eBOM already contains a cycle |
             | `UNSUPPORTED_CI_TYPE` | the branch's stored rows cannot be read (see `StructureUnprocessable`) |
             | `REVISION_CHOICE_REQUIRED` | a `claim` or `convert-to-native` sent neither `childItemRevisionId` nor `trackChildRevision: true`, or sent both; an `update` sent both; an `update` with `autoClaim` that claims a `base` edge sent neither |
@@ -2014,7 +2109,9 @@ paths:
         required entries only — the whole set a commit must decide.
 
         `summary`, `diffFingerprint` and `previewId` describe the **complete** diff on every page,
-        so a caller knows the size of the diff before paging, and can commit from any page. Follow
+        so a caller knows the size of the diff before paging, and can commit from any page.
+        `summary` counts the entries this caller gets; `diffFingerprint` and `previewId` cover
+        the whole diff, the same for every caller. Follow
         `page.nextCursor` for the rest. Each page continues after the last entry the previous page
         returned, and the positions and their values are fixed by the state the first page
         resolved: the cursor carries that state, so an edit saved between pages does not show on
@@ -2045,7 +2142,21 @@ paths:
         Each entry tied to a row of the branch's current tree names it in `target.rowKey`, the
         same key the [branch tree read](#operation/getBranchTree) uses, so a client can show the
         entry in the tree. It is null for `member-added` (the branch has no such row yet) and for
-        `source-version-advance` (about the root).
+        `source-version-advance` (about the root). Where the member renders more than once, it
+        names the first occurrence the caller sees, and `target.path` runs through parts the
+        caller sees.
+
+        ## Lines the caller cannot see
+
+        An entry on a line the caller cannot see, on either side, is left out, with any warning
+        that names only items on such lines, and `hasHiddenLines` is then `true`. Entry kinds,
+        decision tiers, `availableActions`, `hasChanges`, `diffFingerprint` and `previewId` are
+        decided over the whole diff and are the same for every caller; `summary` counts only the
+        entries this caller gets. A required entry left out this way still has to be decided, so
+        a commit by this caller is refused `409 DISPOSITION_REQUIRED` (see the
+        [commit](#operation/commitSiteBomPull)); someone who can see the line must commit the pull.
+        A source version whose root item the caller cannot see carries `rootItemRedacted: true`.
+        See [Lines a reader cannot see](#section/Lines-a-reader-cannot-see).
 
         ## Access
 
@@ -2525,7 +2636,11 @@ paths:
         carries only the kinds it observed. A comparison is read by a client rendering a fixed set
         of counters, and an absent key would make every one of them a null check.
 
-        Counts are always over the **whole** comparison, on every page.
+        Counts are always over the **whole** comparison, on every page, and over the entries the
+        caller gets: an entry on a line the caller cannot see, on either side, is left out and not
+        counted, and `hasHiddenLines` is then `true`. `identical` reads the same entries, while
+        entry kinds and `entryId`s are decided over both whole sides and are the same for every
+        caller (see [Lines a reader cannot see](#section/Lines-a-reader-cannot-see)).
 
         ## Ordering and paging
 
@@ -2548,7 +2663,9 @@ paths:
 
         Each entry names the left side's row in `target.rowKey`, the same key the left side's tree
         read uses, so a client can show the entry in the tree. It is null for `member-added` (the
-        left side has no such row) and for `root-version-differs`.
+        left side has no such row) and for `root-version-differs`. Where the member renders more
+        than once, it names the first occurrence the caller sees, and `target.path` runs through
+        parts the caller sees.
 
         To see the same differences laid over the tree itself, read the left side's tree with
         `compare=` (see the [branch tree read](#operation/getBranchTree)). Both use one join, so
@@ -3092,7 +3209,7 @@ components:
     StructureTree:
       type: object
       description: The response body of the branch and source tree reads — one page of a branch's effective structure, or of a source's structure on its own.
-      required: [rootRevisionId, snapshot, parentRowKey, rows, warnings, page]
+      required: [rootRevisionId, snapshot, parentRowKey, rows, warnings, hasHiddenLines, page]
       properties:
         asOf:
           type: string
@@ -3127,6 +3244,16 @@ components:
             Warnings about **rows in this page** only, each naming its row by `rowKey`. Always
             present; empty rather than absent. Whole-configuration warnings are on the findings.
           items: { $ref: '#/components/schemas/TreeWarning' }
+        hasHiddenLines:
+          type: boolean
+          description: |
+            True when at least one line was left out because the caller cannot see its
+            `Assembly__c` record, its part or its parent part, anywhere in the structure and not
+            only on this page; each such line is left out with everything beneath it. It gives no
+            count and no position. Always present, `false` when nothing was left out. A caller who
+            cannot see the root item gets no rows and `true`. See
+            [Lines a reader cannot see](#section/Lines-a-reader-cannot-see).
+          examples: [false]
         lineFields:
           type: array
           description: |
@@ -3226,7 +3353,7 @@ components:
             - [quantity, PDLM__Notes__c]
         oldValues:
           type: object
-          description: On `modified`, the **target's** value of each changed `quantity`, `findNumber` and child revision, keyed `quantity`, `findNumber` and `childItemRevisionId`; empty otherwise. Other changed line fields have no entry here; the target's value is in the comparison's entry.
+          description: On `modified`, the **target's** value of each changed `quantity`, `findNumber` and child revision, keyed `quantity`, `findNumber` and `childItemRevisionId`; empty otherwise. Other changed line fields have no entry here; the target's value is in the comparison's entry. The `quantity` or `findNumber` value is null for a caller without field Read on `Quantity__c` or `Find_Number__c`.
           additionalProperties: true
           examples:
             - { quantity: 2 }
@@ -3611,7 +3738,7 @@ components:
             eBOM line's `Assembly__c` Id, or `ci-<Branch_CI__c Id>` for a branch row with no eBOM
             line under it. Required by `claim`, `update`, `exclude`, `restore`, `replace`, `revert`
             and `convert-to-native`; `add` takes none. Missing, it answers `INVALID_REQUEST`; naming
-            no row of the branch, `NOT_FOUND`.
+            no row of the branch, or a row on a line the caller cannot see, `NOT_FOUND`.
 
             It addresses a row **in the read it came from**. It is **not stable across reads**: it
             can change when a revision is cancelled, or after a pull. It is not the line key.
@@ -3916,7 +4043,7 @@ components:
 
     BaselineTree:
       type: object
-      required: [baselineId, resolutionTimePoint, snapshot, parentRowKey, rows, warnings, page]
+      required: [baselineId, resolutionTimePoint, snapshot, parentRowKey, rows, warnings, hasHiddenLines, page]
       properties:
         baselineId: { $ref: '#/components/schemas/SalesforceId' }
         label: { type: string }
@@ -3950,6 +4077,13 @@ components:
             advice about a branch, not a baseline, and are not raised. (A comparison's baseline
             side does carry `STORED_REVISION_RETIRED`.)
           items: { $ref: '#/components/schemas/TreeWarning' }
+        hasHiddenLines:
+          type: boolean
+          description: |
+            As on `StructureTree`: true when lines the caller cannot see were left out, anywhere in
+            the baseline and not only on this page. Always present. The baseline's stored counts,
+            and the drift its findings report, are the same for every caller.
+          examples: [false]
         lineFields:
           type: array
           description: |
@@ -3966,7 +4100,7 @@ components:
     FlattenedStructure:
       type: object
       description: One page of a flattened view — one line per part, quantities multiplied down the tree and summed.
-      required: [rootRevisionId, status, jobId, lines, page]
+      required: [rootRevisionId, status, jobId, lines, hasHiddenLines, page]
       properties:
         asOf:
           type: string
@@ -3986,6 +4120,15 @@ components:
           type: array
           description: Always present; empty rather than absent.
           items: { $ref: '#/components/schemas/FlattenedLine' }
+        hasHiddenLines:
+          type: boolean
+          description: |
+            True when occurrences on lines the caller cannot see were left out, so every line's
+            `totalQuantity` and `occurrences` count only what the caller sees, and a part that
+            appears only on hidden lines has no line. It gives no count and no position. Always
+            present, `false` when nothing was left out. See
+            [Lines a reader cannot see](#section/Lines-a-reader-cannot-see).
+          examples: [false]
         page: { $ref: '#/components/schemas/PageInfo' }
 
     FlattenedLine:
@@ -4011,13 +4154,13 @@ components:
           oneOf: [{ type: string }, { type: 'null' }]
           description: The BOM lines' secondary unique key; null where the lines carry none. Lines of one part at one revision with different keys stay separate, as in the eBOM flattened view.
         totalQuantity:
-          type: number
-          description: The part's quantity multiplied down each occurrence path from the root, summed over every occurrence on this line.
+          oneOf: [{ type: number }, { type: 'null' }]
+          description: The part's quantity multiplied down each occurrence path from the root, summed over every occurrence on this line that the caller sees. Null on every line for a caller without field Read on `Assembly__c.Quantity__c`.
           examples: [12]
         occurrences:
           type: integer
           minimum: 1
-          description: How many places in the tree contribute to this line.
+          description: How many places in the tree that the caller sees contribute to this line.
         warningCodes:
           type: array
           description: '`MIXED_REVISION` when the same part also appears at another revision, on another line. Always present.'
@@ -4112,7 +4255,7 @@ components:
 
     PullPreview:
       type: object
-      required: [status, jobId, sourceId, branchId, sourceType, currentSourceVersion, hasChanges, summary, entries, warnings, page, previewId, diffFingerprint, generatedAt]
+      required: [status, jobId, sourceId, branchId, sourceType, currentSourceVersion, hasChanges, summary, entries, warnings, hasHiddenLines, page, previewId, diffFingerprint, generatedAt]
       properties:
         status:
           allOf: [{ $ref: '#/components/schemas/OutputStatus' }]
@@ -4158,7 +4301,19 @@ components:
 
             `STORED_REVISION_RETIRED` is not raised here; the branch tree read and the comparison
             raise it.
+
+            A warning that names only items on lines the caller cannot see is left out.
           items: { $ref: '#/components/schemas/TreeWarning' }
+        hasHiddenLines:
+          type: boolean
+          description: |
+            True when an entry was left out because it is on a line the caller cannot see, on
+            either side, anywhere in the diff and not only on this page. It gives no count and no
+            position. `summary` counts only the entries the caller gets, while `hasChanges`,
+            `diffFingerprint` and `previewId` describe the whole diff for every caller, so a commit
+            is checked against the same diff whoever previewed it. Always present, `false` when
+            nothing was left out. See [Lines a reader cannot see](#section/Lines-a-reader-cannot-see).
+          examples: [false]
         page: { $ref: '#/components/schemas/PageInfo' }
         previewId:
           type: string
@@ -4195,14 +4350,29 @@ components:
         `rootItemRevisionId`, `rootItemNumber` and `rootRevisionLabel` name an `Item_Revision__c`,
         because every source in this version is an eBOM source. A later source type would add an
         alternative shape, discriminated on `PullPreview.sourceType` — an additive change.
-      required: [rootItemRevisionId, resolutionTimestamp]
+      required: [rootItemRevisionId, rootItemRedacted, resolutionTimestamp]
       properties:
         sourceRevisionId:
           oneOf: [{ $ref: '#/components/schemas/SalesforceId' }, { type: 'null' }]
           description: The `Branch_Source_Rev__c` recording this acceptance. **Null on `candidateSourceVersion`**, which does not exist until a commit creates it.
         rootItemRevisionId: { $ref: '#/components/schemas/SalesforceId' }
-        rootItemNumber: { type: string, examples: ['Assy-100'] }
-        rootRevisionLabel: { type: string, examples: ['rev-1'] }
+        rootItemNumber:
+          oneOf: [{ type: string }, { type: 'null' }]
+          description: The root item's number. Blank when `rootItemRedacted` is true.
+          examples: ['Assy-100']
+        rootRevisionLabel:
+          oneOf: [{ type: string }, { type: 'null' }]
+          description: The root revision's label. Blank when `rootItemRedacted` is true.
+          examples: ['rev-1']
+        rootItemRedacted:
+          type: boolean
+          description: |
+            True when the caller cannot see the root: their read of the root revision does not
+            return it, so `rootItemNumber` and `rootRevisionLabel` are blank. `rootItemRevisionId`
+            stays, because a record id grants no access to its record. A caller without object
+            Read on `Item_Revision__c` gets `true` even for a root item they can see. Always
+            present, `false` otherwise.
+          examples: [false]
         resolutionTimestamp:
           type: string
           format: date-time
@@ -4216,7 +4386,7 @@ components:
 
     DiffSummary:
       type: object
-      description: Counts over the **whole** diff, on every page, so a caller can render "N informational, M requiring a decision" without paging through `entries`.
+      description: Counts over the **whole** diff, on every page, so a caller can render "N informational, M requiring a decision" without paging through `entries`. They count only the entries this caller gets; an entry on a line the caller cannot see is not counted (see `PullPreview.hasHiddenLines`).
       required: [total, informational, required, byKind]
       properties:
         total: { type: integer, minimum: 0 }
@@ -4345,11 +4515,12 @@ components:
             tree on a pull preview, in the **left** side's tree on a comparison. A client uses it
             to show the entry in the tree. Null when that tree has no such row (`member-added`) and
             on a root entry. When the member renders at more than one occurrence, the first in tree
-            order.
+            order among the rows the caller sees: where a subassembly is supplied both by a line
+            the caller cannot see and by a visible one, its first visible occurrence.
           examples: ['a0Bg8000000Ab10']
         path:
           type: array
-          description: Breadcrumb from the root to this member's parent, for UI context.
+          description: Breadcrumb from the root to this member's parent, for UI context. It runs through the rows the caller sees, so it never passes through a line hidden from them.
           items: { $ref: '#/components/schemas/PathSegment' }
 
     PathSegment:
@@ -4394,18 +4565,22 @@ components:
 
         `parentItemNumber`, `childItemNumber`, `childItemName` and `childRevisionLabel` are
         populated on every read. They are looked
-        up once per page, never once per row. They are display values: null where the record is
-        not visible to the caller, so never treat a null as evidence that an item has no number.
-        `childItemName` is also null where field-level security hides `Item__c.Description__c`
-        (the read is not refused). The other three come from fields field-level security cannot
-        hide: the item's `Name`, and the revision's required `Revision__c`.
+        up once per page, never once per row. They are display values, so never treat a null as
+        evidence that an item has no number. A line whose part the caller cannot see is not
+        returned at all (see [Lines a reader cannot see](#section/Lines-a-reader-cannot-see)), so
+        the numbers are blank only where the item has been deleted. `childItemName` is null where
+        field-level security hides `Item__c.Description__c` (the read is not refused), and
+        `childRevisionLabel` is null for a caller without object Read on `Item_Revision__c`. The
+        other fields come from fields field-level security cannot hide: the item's `Name`, and the
+        revision's required `Revision__c`.
 
         ## Line values
 
         `fields` carries the line's values for the fields of the configuration management line
         field set that the caller can read and that a branch can override, plus the field set's
         formulas, recalculated with the branch's values. `quantity` and `findNumber` repeat the
-        `Quantity__c` and `Find_Number__c` values.
+        `Quantity__c` and `Find_Number__c` values, and follow field-level security too: each is
+        null for a caller without field Read on its field, and rows then sort as if it were blank.
 
         A field set member a branch cannot override is **not returned**, even when the caller can
         read it: a standard field (`CurrencyIsoCode` aside), an auto-number, an encrypted, rich
@@ -4467,10 +4642,14 @@ components:
             the top of a pull diff or comparison is about the root *item*, which has no parent, no
             quantity and no find number — its `target.ciKind` is `source`, not `assembly-edge`. Every
             edge entry populates all three.
+
+            Also null for a caller without field Read on `Assembly__c.Quantity__c`. Rows then sort
+            as if it were blank, before paging, while entry kinds and a pull's `diffFingerprint`
+            still use the stored value.
           examples: [4]
         findNumber:
           oneOf: [{ type: number }, { type: 'null' }]
-          description: A Salesforce `Number` field, never a string. **Null on a root entry** — see `quantity`.
+          description: A Salesforce `Number` field, never a string. **Null on a root entry** — see `quantity` — and for a caller without field Read on `Assembly__c.Find_Number__c`, as `quantity` is without Read on its field.
           examples: [10]
         fields:
           oneOf:
@@ -4628,6 +4807,10 @@ components:
             after a commit is always `hasChanges: false`, so this is the only place to learn it.)
 
             `member-add-converged` reports `action: "retired"`; see the endpoint description.
+
+            An entry on a line the committing caller cannot see is applied but left out of this
+            array, as it was left out of their preview. There is no `hasHiddenLines` here; the
+            preview carried it.
           items: { $ref: '#/components/schemas/AppliedEntry' }
 
     AppliedEntry:
@@ -4718,7 +4901,7 @@ components:
 
         No envelope, nulls not suppressed, and every collection always `[]` rather than absent —
         the same conventions as the rest of this API.
-      required: [left, right, identical, summary, entries, leftWarnings, rightWarnings, page, generatedAt]
+      required: [left, right, identical, summary, entries, leftWarnings, rightWarnings, hasHiddenLines, page, generatedAt]
       properties:
         left:
           allOf: [{ $ref: '#/components/schemas/ComparisonSide' }]
@@ -4735,6 +4918,11 @@ components:
             the comparison has no entry of any kind other than `member-unchanged`. So it reads the
             same whether or not the unchanged rows were asked for, and a `root-version-differs`
             entry is enough on its own to make it false.
+
+            It reads the entries the caller gets: a difference on a line the caller cannot see
+            does not make it false, and `hasHiddenLines` says that lines were left out. A caller
+            whose visible lines are the same on both sides gets `identical: true` with
+            `hasHiddenLines: true`.
         summary: { $ref: '#/components/schemas/CompareSummary' }
         entries:
           type: array
@@ -4760,6 +4948,18 @@ components:
           type: array
           description: Warnings about the **right** side's own resolution, populated as `leftWarnings` is (without `COMPARE_ROOTS_DIFFER`). Always present; empty rather than absent.
           items: { $ref: '#/components/schemas/TreeWarning' }
+        hasHiddenLines:
+          type: boolean
+          description: |
+            True when a line of either side was left out because the caller cannot see its
+            `Assembly__c` record, its part or its parent part, anywhere in the comparison and not
+            only on this page. Its entries, and any warning that names only items on such lines,
+            are left out, and `summary` and `identical` count only the entries the caller gets,
+            though entry kinds are decided over both whole sides. It gives no count and no
+            position. A side whose root the caller cannot see hides all of that side's lines, and
+            carries `rootItemRedacted: true`. Always present, `false` when nothing was left out.
+            See [Lines a reader cannot see](#section/Lines-a-reader-cannot-see).
+          examples: [false]
         page: { $ref: '#/components/schemas/PageInfo' }
         generatedAt:
           type: string
@@ -4779,7 +4979,7 @@ components:
         comparison's answer is unreadable without knowing what was compared — `member-added` means
         nothing until the reader knows the right side is a baseline from March rather than the
         branch's own source.
-      required: [kind, id]
+      required: [kind, id, rootItemRedacted]
       properties:
         kind: { $ref: '#/components/schemas/CompareSideKind' }
         id:
@@ -4791,13 +4991,26 @@ components:
             The side's own display name where the addressed record has one — `Branch__c.Label__c`
             for a branch, `Baseline__c.Name` for a baseline — and the **root item number** otherwise,
             so a UI always has something to render beside the column. A `source` and an `ebom` side
-            are named by what they supply rather than by a record a user would recognise.
+            are named by what they supply rather than by a record a user would recognise. Blank on
+            such a side when `rootItemRedacted` is true.
           examples: ['Site BOM-GDL']
         rootItemId:
           oneOf: [{ $ref: '#/components/schemas/SalesforceId' }, { type: 'null' }]
         rootItemNumber:
           oneOf: [{ type: string }, { type: 'null' }]
+          description: The root item's number. Blank when `rootItemRedacted` is true.
           examples: ['Assy-100']
+        rootItemRedacted:
+          type: boolean
+          description: |
+            True when the caller cannot see this side's root: their read of the root revision does
+            not return it, so `rootItemNumber`, `rootRevisionLabel` and, on a `source` or `ebom`
+            side, `label` are blank. `rootItemId` and `rootRevisionId` stay, because a record id
+            grants no access to its record. Every line hangs from the root, so all of this side's
+            lines are hidden too (`Comparison.hasHiddenLines`). A caller without object Read on
+            `Item_Revision__c` gets `true` even for a root item they can see. Always present;
+            `false` otherwise, and on a side with no root.
+          examples: [false]
         rootRevisionId:
           oneOf: [{ $ref: '#/components/schemas/SalesforceId' }, { type: 'null' }]
           description: |
@@ -4808,6 +5021,7 @@ components:
             rather than changing it.
         rootRevisionLabel:
           oneOf: [{ type: string }, { type: 'null' }]
+          description: The root revision's label. Blank when `rootItemRedacted` is true.
           examples: ['rev-1']
         asOf:
           type: string
@@ -4887,6 +5101,8 @@ components:
       type: object
       description: |
         Counts over the **whole** comparison, on every page — never over one page of entries.
+        They count only the entries this caller gets: an entry on a line the caller cannot see is
+        not counted (see `Comparison.hasHiddenLines`).
 
         Read the two groups differently. `total` and `byKind` count entries **emitted**, so both
         move with `includeUnchanged`. `added`, `removed`, `differing` and `unchanged` count
@@ -5000,6 +5216,7 @@ components:
         | `FORBIDDEN` | a write to a branch the caller can see but not edit |
         | `FORBIDDEN` | a line value written to an `Assembly__c` field the caller has no field-level Edit on (per operation) |
         | `FORBIDDEN` | an object or field read grant this endpoint requires is missing |
+        | `FORBIDDEN` | no object Read on `Item__c` on a read that resolves a structure, or on `Item__c` or `Assembly__c` on a read that lists lines or a delta batch with operations; refused before anything is shown (see [Lines a reader cannot see](#section/Lines-a-reader-cannot-see)) |
 
         A field-level denial on a read is also answered 403: every read on this path uses a fixed
         set of fields, so when a query fails, missing field access is far and away the likeliest
@@ -5124,7 +5341,7 @@ components:
         | code | Cause | Remedy |
         |---|---|---|
         | `STALE_REVISION` | `diffFingerprint` or `previewId` mismatch (a `previewId` in an older format included), or an `entryId` that no longer names an entry in the freshly re-resolved diff | re-run `pull-preview` and resubmit |
-        | `DISPOSITION_REQUIRED` | a `claim-orphaned` entry has no decision — the only kind that can raise it. (A live `replace` substitute whose superseded line upstream keeps is `claim-retained` and never raises it.) | supply one for every required entry |
+        | `DISPOSITION_REQUIRED` | a `claim-orphaned` entry has no decision — the only kind that can raise it. (A live `replace` substitute whose superseded line upstream keeps is `claim-retained` and never raises it.) The detail names the entry's `entryId` and label; when the entry is on a line the committer cannot see, it is a fixed message instead that names no entry, line or item | supply one for every required entry; for a line the committer cannot see, someone who can see it must commit the pull |
         | `NOT_RELEASED` / `CANDIDATE_NOT_NEWER` | revalidated at commit time and no longer qualifies | pick another candidate |
         | `CONCURRENT_WRITE` | another transaction — a delta batch or another commit — held the branch's write lock for the whole wait (about 10 seconds); the server does not retry | send the same request again |
       content:
@@ -5139,6 +5356,11 @@ components:
               value:
                 code: DISPOSITION_REQUIRED
                 message: 'This pull orphans a claim you made. Choose to keep it as branch-owned content or remove it before committing. (f4880c6b3e1a9d75, Harness-011)'
+            dispositionRequiredHiddenLine:
+              summary: The undecided orphaned claim is on a line the committer cannot see
+              value:
+                code: DISPOSITION_REQUIRED
+                message: 'This pull orphans a claim you made. Choose to keep it as branch-owned content or remove it before committing. (The claim is on a line you cannot see, so someone who can see that line must commit this pull.)'
 
     PullUnprocessable:
       description: |
@@ -5407,6 +5629,7 @@ components:
             warningCodes: []
             redline: null
         warnings: []
+        hasHiddenLines: false
         page:
           limit: 500
           hasMore: false
@@ -5488,6 +5711,7 @@ components:
             warningCodes: []
             redline: null
         warnings: []
+        hasHiddenLines: false
         page:
           limit: 2
           hasMore: true
@@ -5571,6 +5795,7 @@ components:
             warningCodes: []
             redline: null
         warnings: []
+        hasHiddenLines: false
         page:
           limit: 500
           hasMore: false
@@ -5601,6 +5826,7 @@ components:
           rootItemNumber: Assy-100
           rootRevisionId: a0Ag8000000Ab01EAC
           rootRevisionLabel: rev-1
+          rootItemRedacted: false
           asOf: '2026-04-05T17:22:03.518Z'
           sourceTimePoint: '2026-01-15T00:00:00.000Z'
         rows:
@@ -5745,6 +5971,7 @@ components:
               oldValues: {}
               entryId: '6e0a8c31f5b97d42'
         warnings: []
+        hasHiddenLines: false
         page:
           limit: 500
           hasMore: false
@@ -5863,6 +6090,7 @@ components:
             itemId: a02g8000000Ab32EAC
             itemRevisionIds: [a0Ag8000000Ab73EAC]
             governingTimestamps: []
+        hasHiddenLines: false
         page:
           limit: 500
           hasMore: false
@@ -6013,6 +6241,7 @@ components:
             warningCodes: []
             redline: null
         warnings: []
+        hasHiddenLines: false
         page:
           limit: 500
           hasMore: false
@@ -6070,6 +6299,7 @@ components:
             itemId: a02g8000000Ab20EAC
             itemRevisionIds: [a0Ag8000000Ab41EAC]
             governingTimestamps: []
+        hasHiddenLines: false
         page:
           limit: 500
           hasMore: false
@@ -6178,6 +6408,7 @@ components:
             warningCodes: []
             redline: null
         warnings: []
+        hasHiddenLines: false
         page:
           limit: 500
           hasMore: false
@@ -6223,6 +6454,7 @@ components:
             totalQuantity: 1
             occurrences: 1
             warningCodes: []
+        hasHiddenLines: false
         page:
           limit: 500
           hasMore: false
@@ -6482,6 +6714,7 @@ components:
             warningCodes: []
             redline: null
         warnings: []
+        hasHiddenLines: false
         page:
           limit: 500
           hasMore: false
@@ -6532,6 +6765,7 @@ components:
             warningCodes: []
             redline: null
         warnings: []
+        hasHiddenLines: false
         page:
           limit: 500
           hasMore: false
@@ -6602,6 +6836,7 @@ components:
           rootItemRevisionId: a0Ag8000000Ab01EAC
           rootItemNumber: Assy-100
           rootRevisionLabel: rev-1
+          rootItemRedacted: false
           resolutionTimestamp: '2026-01-15T00:00:00.000Z'
           acceptedAt: '2026-01-15T09:12:44.000Z'
         candidateSourceVersion:
@@ -6609,6 +6844,7 @@ components:
           rootItemRevisionId: a0Ag8000000Ab02EAC
           rootItemNumber: Assy-100
           rootRevisionLabel: rev-2
+          rootItemRedacted: false
           resolutionTimestamp: '2026-04-02T00:00:00.000Z'
           acceptedAt: null
         hasChanges: true
@@ -6850,6 +7086,7 @@ components:
                 quantity: 1
                 findNumber: 60
         warnings: []
+        hasHiddenLines: false
         page:
           limit: 200
           hasMore: false
@@ -6884,6 +7121,7 @@ components:
           rootItemRevisionId: a0Ag8000000Ab01EAC
           rootItemNumber: Assy-100
           rootRevisionLabel: rev-1
+          rootItemRedacted: false
           resolutionTimestamp: '2026-01-15T00:00:00.000Z'
           acceptedAt: '2026-01-15T09:12:44.000Z'
         candidateSourceVersion:
@@ -6891,6 +7129,7 @@ components:
           rootItemRevisionId: a0Ag8000000Ab02EAC
           rootItemNumber: Assy-100
           rootRevisionLabel: rev-2
+          rootItemRedacted: false
           resolutionTimestamp: '2026-04-02T00:00:00.000Z'
           acceptedAt: null
         hasChanges: true
@@ -7014,6 +7253,7 @@ components:
                 quantity: 2
                 findNumber: 20
         warnings: []
+        hasHiddenLines: false
         page:
           limit: 200
           hasMore: false
@@ -7046,6 +7286,7 @@ components:
           rootItemRevisionId: a0Ag8000000Ab01EAC
           rootItemNumber: Assy-100
           rootRevisionLabel: rev-1
+          rootItemRedacted: false
           resolutionTimestamp: '2026-01-15T00:00:00.000Z'
           acceptedAt: '2026-01-15T09:12:44.000Z'
         candidateSourceVersion:
@@ -7053,6 +7294,7 @@ components:
           rootItemRevisionId: a0Ag8000000Ab02EAC
           rootItemNumber: Assy-100
           rootRevisionLabel: rev-2
+          rootItemRedacted: false
           resolutionTimestamp: '2026-04-02T00:00:00.000Z'
           acceptedAt: null
         hasChanges: true
@@ -7204,6 +7446,7 @@ components:
                 quantity: 2
                 findNumber: 20
         warnings: []
+        hasHiddenLines: false
         page:
           limit: 200
           hasMore: false
@@ -7225,6 +7468,7 @@ components:
           rootItemRevisionId: a0Ag8000000Ab02EAC
           rootItemNumber: Assy-100
           rootRevisionLabel: rev-2
+          rootItemRedacted: false
           resolutionTimestamp: '2026-04-02T00:00:00.000Z'
           acceptedAt: '2026-04-05T17:30:11.000Z'
         candidateSourceVersion: null
@@ -7236,6 +7480,7 @@ components:
           byKind: {}
         entries: []
         warnings: []
+        hasHiddenLines: false
         page:
           limit: 200
           hasMore: false
@@ -7263,6 +7508,7 @@ components:
           rootItemRevisionId: a0Ag8000000Ab01EAC
           rootItemNumber: Assy-100
           rootRevisionLabel: rev-1
+          rootItemRedacted: false
           resolutionTimestamp: '2026-01-15T00:00:00.000Z'
           acceptedAt: '2026-01-15T09:12:44.000Z'
         candidateSourceVersion:
@@ -7270,6 +7516,7 @@ components:
           rootItemRevisionId: a0Ag8000000Ab02EAC
           rootItemNumber: Assy-100
           rootRevisionLabel: rev-2
+          rootItemRedacted: false
           resolutionTimestamp: '2026-04-02T00:00:00.000Z'
           acceptedAt: null
         hasChanges: true
@@ -7309,6 +7556,7 @@ components:
               rowKey: null
               path: [{ ciKind: source, label: Assy-100, ciId: null, targetKey: null }]
         warnings: []
+        hasHiddenLines: false
         page:
           limit: 2
           hasMore: true
@@ -7404,6 +7652,7 @@ components:
           rootItemNumber: Assy-100
           rootRevisionId: a0Ag8000000Ab01EAC
           rootRevisionLabel: rev-1
+          rootItemRedacted: false
           asOf: '2026-04-05T17:22:03.518Z'
           sourceTimePoint: '2026-01-15T00:00:00.000Z'
         right:
@@ -7414,6 +7663,7 @@ components:
           rootItemNumber: Assy-100
           rootRevisionId: a0Ag8000000Ab01EAC
           rootRevisionLabel: rev-1
+          rootItemRedacted: false
           asOf: '2026-04-05T17:22:03.518Z'
           sourceTimePoint: '2026-01-15T00:00:00.000Z'
         identical: true
@@ -7434,6 +7684,7 @@ components:
         entries: []
         leftWarnings: []
         rightWarnings: []
+        hasHiddenLines: false
         page:
           limit: 200
           hasMore: false
@@ -7450,6 +7701,7 @@ components:
           rootItemNumber: Assy-100
           rootRevisionId: a0Ag8000000Ab01EAC
           rootRevisionLabel: rev-1
+          rootItemRedacted: false
           asOf: '2026-04-05T17:22:03.518Z'
           sourceTimePoint: '2026-01-15T00:00:00.000Z'
         right:
@@ -7460,6 +7712,7 @@ components:
           rootItemNumber: Assy-100
           rootRevisionId: a0Ag8000000Ab02EAC
           rootRevisionLabel: rev-2
+          rootItemRedacted: false
           # One clock, twice: a raw eBOM walk has no acceptance pinning it, so its traversal clock
           # IS its T_R — here the release date of rev-2, since no rightAsOf was sent.
           asOf: '2026-04-02T00:00:00.000Z'
@@ -7627,6 +7880,7 @@ components:
                 findNumber: 40
         leftWarnings: []
         rightWarnings: []
+        hasHiddenLines: false
         page:
           limit: 200
           hasMore: false
@@ -7643,6 +7897,7 @@ components:
           rootItemNumber: Assy-100
           rootRevisionId: a0Ag8000000Ab01EAC
           rootRevisionLabel: rev-1
+          rootItemRedacted: false
           asOf: '2026-04-05T17:22:03.518Z'
           sourceTimePoint: '2026-01-15T00:00:00.000Z'
         right:
@@ -7653,6 +7908,7 @@ components:
           rootItemNumber: Assy-100
           rootRevisionId: a0Ag8000000Ab02EAC
           rootRevisionLabel: rev-2
+          rootItemRedacted: false
           asOf: '2026-04-02T00:00:00.000Z'
           sourceTimePoint: '2026-04-02T00:00:00.000Z'
         identical: false
@@ -7865,6 +8121,7 @@ components:
                 findNumber: 40
         leftWarnings: []
         rightWarnings: []
+        hasHiddenLines: false
         page:
           limit: 200
           hasMore: false
@@ -7881,6 +8138,7 @@ components:
           rootItemNumber: Assy-100
           rootRevisionId: a0Ag8000000Ab01EAC
           rootRevisionLabel: rev-1
+          rootItemRedacted: false
           asOf: '2026-04-05T17:22:03.518Z'
           sourceTimePoint: '2026-01-15T00:00:00.000Z'
         right:
@@ -7891,6 +8149,7 @@ components:
           rootItemNumber: Assy-100
           rootRevisionId: a0Ag8000000Ab02EAC
           rootRevisionLabel: rev-2
+          rootItemRedacted: false
           asOf: '2026-04-02T00:00:00.000Z'
           sourceTimePoint: '2026-04-02T00:00:00.000Z'
         identical: false
@@ -7997,6 +8256,7 @@ components:
                 findNumber: 10
         leftWarnings: []
         rightWarnings: []
+        hasHiddenLines: false
         page:
           limit: 2
           hasMore: true
