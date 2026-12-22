@@ -227,16 +227,31 @@ info:
       exist; so does an `add` directly beneath a root the caller cannot see. An `add` beneath a part
       that only hidden lines supply answers `PARENT_NOT_IN_BRANCH`, as beneath a part the branch
       does not hold. Every other refusal is decided over the whole configuration, so it is the same
-      for every caller. A pull commit that leaves a `claim-orphaned` entry on a hidden line
-      undecided is refused `409 DISPOSITION_REQUIRED` with a fixed message that names no entry,
-      line or item: someone who can see that line must commit the pull.
+      for every caller. A pull commit with any entry on a hidden line, an undecided
+      `claim-orphaned` entry included, is refused `403 HIDDEN_CONTENT` before anything is written:
+      someone who can see that line must commit the pull.
     - **Quantity and find number follow field-level security.** For a caller without field Read
       on `Assembly__c.Quantity__c` or `Assembly__c.Find_Number__c`, `quantity` and `findNumber` are
-      null wherever a line carries them (a tree row, a comparison or pull preview entry's state, and
-      the keys of a redline's `oldValues`), and so is a flattened line's `totalQuantity` without
-      Read on `Quantity__c`. Rows then sort as if the value were blank, before paging. Entry kinds
-      and `diffFingerprint` still use the stored values. The other line values in `fields` already
-      follow field-level security.
+      null wherever a line carries them (a tree row, and a comparison or pull preview entry's
+      state), and so is a flattened line's `totalQuantity` without Read on `Quantity__c`. A
+      redline's `oldValues` has no key for such a field. Rows then sort as if the value were
+      blank, before paging. Entry kinds and `diffFingerprint` still use the stored values. The
+      other line values in `fields` already follow field-level security.
+    - **Differences are classified on every field, for every reader.** A comparison entry's kind
+      and a redline's status are decided on every field of the configuration management line
+      field set, whoever reads them, so a pair that differs only in a field the caller may not
+      read is `member-differs` (a redline `modified`) for every caller, and `summary` and
+      `identical` agree for every caller apart from hidden lines. `differingFields` and
+      `changedFields` name only the fields the caller may read, so they can be empty on such an
+      entry, and `hasHiddenDifferences` is then `true`. No value of a field the caller may not
+      read is returned.
+    - **A line the caller can see but not fully read can still be changed.** Edit access to the
+      branch is enough to exclude, restore or revert it, or to pull a change to it, whether or not
+      the caller may read every field on it, as deleting an eBOM line checks access to the record
+      and not to its fields. Only a value the caller sends needs field-level Edit
+      (`403 FORBIDDEN`). Excluding a visible line that has lines hidden beneath it is allowed too.
+      A pull preview says whether an entry on a hidden line stops the caller from committing the
+      pull (`canCommit`).
     - **Object access the hiding needs.** Every read that resolves a structure needs object Read on
       `Item__c`, and every read that lists lines, and a delta batch with operations, also needs
       object Read on `Assembly__c`. Without either, the request is refused `403 FORBIDDEN` before
@@ -260,6 +275,14 @@ info:
       query is read from the cursor, so every other parameter except `limit` is ignored beside it.
       Cursors are opaque, do not expire, and must not be parsed. **There is no total row count.**
       `hasMore` is the only end-of-data signal.
+    - **What a cursor holds.** A cursor holds identities and positions only: the last row's
+      `rowKey`, entry's `entryId` or line's record Ids, which the page already gave the client, and
+      its position in the order the page was cut from. It never holds an item number, a name, a
+      revision label, a breadcrumb label or a line value, so a cursor discloses nothing its reader
+      may not see. The next page resumes just after that row, entry or line, found by its
+      identity; if it is gone, at the position it held, where the one that followed it now sits.
+      Cursors begin `c3.`. A cursor in an older format (`c2.` or earlier) is refused
+      `400 INVALID_REQUEST`; start the read again without it.
     - **Rows.** Every tree row carries a server-issued `rowKey`, its parent's `parentRowKey`, a
       `level` (1 for the root's children) and `hasChildren`. Two occurrences of one item get two
       different `rowKey`s, so a client re-nests rows by `parentRowKey`, never by item id. Children
@@ -580,7 +603,7 @@ paths:
           only items on hidden lines. A caller who cannot see the root item gets this `200` with no
           rows and `hasHiddenLines: true`, not `404`. With `compare=`, a `removed` row on a line
           the caller cannot see is left out too, and a quantity or find number the caller cannot
-          read is null in `oldValues`.
+          read has no key in `oldValues`.
         - **Unreachable rows are dropped.** A delta can name a parent item that is not in the tree —
           a subassembly whose item had nothing released at T_R drops out, and a claim beneath it
           survives the overlay as a row with an absent parent. This read walks down from the root and
@@ -648,7 +671,7 @@ paths:
         |---|---|---|
         | `added` | this tree has the row; the target does not | `member-removed` |
         | `removed` | the target has the row; this tree does not | `member-added` |
-        | `modified` | both have it; `changedFields` lists what differs and `oldValues` holds the target's values | `member-differs` |
+        | `modified` | both have it; `changedFields` lists what differs that the caller may read and `oldValues` holds the target's values | `member-differs` |
         | `unchanged` | both have it, identical | `member-unchanged` |
 
         Note that the comparison names its kinds from the **target's** point of view, so `added`
@@ -662,6 +685,11 @@ paths:
           the comparison pairs that position elsewhere in this tree.
         - **An excluded row is `removed` itself**, not duplicated: the branch renders its tombstone,
           and the target still has the line.
+        - **The status is decided on every line field, whoever reads it.** A row that differs from
+          the target only in a field the caller may not read is `modified` for every caller, with
+          an empty `changedFields` and `hasHiddenDifferences: true` for this one.
+          `changedFields` names only fields the caller may read, and `oldValues` has a key only
+          for a field `changedFields` names.
         - **`hasChildren`** is true when either side has children, so a row whose children were
           all removed still expands.
         - **A position the join cannot pair degrades.** Rather than answering
@@ -1202,10 +1230,10 @@ paths:
         | `claim` | `targetKey`, and **exactly one of** `childItemRevisionId` \| `trackChildRevision: true` | Takes one live eBOM line into the branch as a copy-on-write claim, so the branch can diverge from it. Copies quantity and find number as they stand; the child revision is the caller's choice — a chosen revision **pins** it, `trackChildRevision: true` **tracks** the source line at T_R. Writes the line's branch row (`Branch_CI__c`) and one log row. |
         | `update` | `targetKey`; **at least one of** `quantity`, `findNumber`, a `fields` pair, `childItemRevisionId`, `trackChildRevision: true`; optional `autoClaim` and the `expect*` fields | Revises a branch-owned edge. Omitted fields keep the row's value. It appends a new log row that supersedes the row's current one. A `childItemRevisionId` different from the one the row **stores** pins it to that revision; `trackChildRevision: true` clears a stored revision. With `autoClaim: true` it also claims a `base` edge first (see `DeltaOperation.autoClaim`). |
         | `add` | `parentItemId`, `childItemId`, `quantity` (positive); optional `findNumber`, `childItemRevisionId`, `fields` | Adds a part the eBOM never supplied — packaging, fixtures, consumables. Provenance `new`. Without `findNumber` the line has no find number. The child **floats** at `asOf`, unless `childItemRevisionId` pins it. A line cannot appear twice under one parent: if the branch already holds a row for the pair (its own earlier `add`, or a claim or exclusion of an eBOM line with no secondary unique key), the add is refused `409 ALREADY_PRESENT` (change it with `update`) or, when that row is excluded, `409 ALREADY_EXCLUDED` (`restore` it). |
-        | `exclude` | `targetKey` | Tombstones a row. **No cascade is written** — the descendant prune is computed at read time, because a descendant still supplied through another path must survive. |
+        | `exclude` | `targetKey` | Tombstones a row. **No cascade is written** — the descendant prune is computed at read time, because a descendant still supplied through another path must survive. It needs only edit access to the branch, whether or not the caller can read every field on the row, and it is allowed on a visible row that has lines hidden beneath it. |
         | `restore` | `targetKey` | Lifts an exclusion. When the exclusion superseded a branch row, `restore` appends a row that copies that row's values, claim and chosen revision, so the line renders as it did before. When it superseded none (a `base` row excluded without being claimed), it appends a revert, and the line falls back to what its source supplies. |
         | `replace` | `targetKey`, `newChildItemId`, `quantity` (positive); optional `findNumber`, `childItemRevisionId`, `fields` | Substitutes a different child for the one a source line supplies, **recording that it is a substitution**, so the pair does not read as an unrelated removal plus an unrelated addition. Without `findNumber` the substitute keeps the replaced line's find number. The substitute floats at `asOf` unless `childItemRevisionId` pins it. `targetKey` names a `base` or claimed row, including a claimed row whose eBOM line a pull removed (rendered under `ci-<Branch_CI__c Id>`). A row the branch added, or a substitute, is refused `400 INVALID_REQUEST`. |
-        | `revert` | `targetKey` | Discards the branch's claim so the row falls back to what its source supplies. Nothing is deleted: the revert is recorded in the branch log, and the branch content for the row stops applying. |
+        | `revert` | `targetKey` | Discards the branch's claim so the row falls back to what its source supplies. Nothing is deleted: the revert is recorded in the branch log, and the branch content for the row stops applying. It needs only edit access to the branch: the branch's own values are dropped, including any in a field the caller cannot read. |
         | `convert-to-native` | `targetKey`, and **exactly one of** `childItemRevisionId` \| `trackChildRevision: true` | Severs a claiming edge's link to the source it claims: same quantity and find number, but now branch-owned in its own right (`provenance` flips `claiming` → `new`). The child revision is the caller's choice — a chosen revision is stamped on, `trackChildRevision: true` floats at `asOf`. |
 
         ### `update` in detail
@@ -1353,7 +1381,9 @@ paths:
         Writing a line value also requires field-level Edit on that `Assembly__c` field, the
         `quantity` and `findNumber` aliases included. The configuration management permission
         sets grant Read on `Assembly__c` and its fields, not Edit, so a user who edits Site BOM
-        values also needs field Edit from a core Propel permission set.
+        values also needs field Edit from a core Propel permission set. Field access is checked only
+        for the values an operation sends: a field the caller cannot read never refuses an
+        operation that sends no value for it.
 
         A batch with operations also needs object Read on `Item__c` and `Assembly__c`, to tell
         which lines the caller can see; without either it is refused `403 FORBIDDEN`. An operation
@@ -2152,11 +2182,25 @@ paths:
         that names only items on such lines, and `hasHiddenLines` is then `true`. Entry kinds,
         decision tiers, `availableActions`, `hasChanges`, `diffFingerprint` and `previewId` are
         decided over the whole diff and are the same for every caller; `summary` counts only the
-        entries this caller gets. A required entry left out this way still has to be decided, so
-        a commit by this caller is refused `409 DISPOSITION_REQUIRED` (see the
-        [commit](#operation/commitSiteBomPull)); someone who can see the line must commit the pull.
-        A source version whose root item the caller cannot see carries `rootItemRedacted: true`.
-        See [Lines a reader cannot see](#section/Lines-a-reader-cannot-see).
+        entries this caller gets. A commit by this caller is then refused `403 HIDDEN_CONTENT`
+        (see the [commit](#operation/commitSiteBomPull)), and `canCommit` says so up front;
+        someone who can see the line must commit the pull. A source version whose root item the
+        caller cannot see carries `rootItemRedacted: true`. See
+        [Lines a reader cannot see](#section/Lines-a-reader-cannot-see).
+
+        ## Whether this caller may commit: `canCommit`
+
+        `canCommit` is `false`, with `cannotCommitCode: HIDDEN_CONTENT`, when an entry was left out
+        because its line is hidden from the caller (`hasHiddenLines`), and only then. The commit by
+        this caller would be refused `403 HIDDEN_CONTENT`. A change to a field the caller cannot
+        read does not affect it: the value is left out of the preview, and the caller may still
+        commit the pull. `canCommit` describes the whole diff, not this page, and is the same on
+        every page.
+
+        `canCommit: true` does not promise that the commit succeeds. It says nothing about
+        staleness or required decisions, nor about the field-level Edit that some decisions need on
+        the values they write (`403 FORBIDDEN`; see the
+        [commit](#operation/commitSiteBomPull)).
 
         ## Access
 
@@ -2386,8 +2430,29 @@ paths:
         Requires both configuration management custom permissions (see
         [Permissions](#section/Permissions)), checked **before the body is read**, and edit access
         to the branch record: a caller who can see the branch but not edit it is refused
-        `403 FORBIDDEN`. An `accept-fields` decision that writes a line value also needs
-        field-level Edit on that `Assembly__c` field, as a delta `update` does.
+        `403 FORBIDDEN`. A decision that writes line values also needs field-level Edit on each of
+        those `Assembly__c` fields, as a delta operation that sends them does, or the commit is
+        refused `403 FORBIDDEN`: an `accept-fields` decision for the values it takes, and a decision
+        that keeps a line the source removed by adding it to the branch as a new line, for the
+        values of that line. The preview's `canCommit` does not foresee this refusal, because it
+        depends on the decisions sent. No other decision needs access to the line's fields.
+
+        ## Lines the caller cannot see
+
+        A commit is refused **`403 HIDDEN_CONTENT`**, before anything is written, when an entry of
+        the diff is on a line hidden from the caller, on either side, an undecided `claim-orphaned`
+        entry included (see [Lines a reader cannot see](#section/Lines-a-reader-cannot-see)). The
+        preview's `canCommit` says so in advance.
+
+        A field the caller cannot read refuses nothing, whether the source changes it or a
+        `remove`, `release` or `use-source-line` decision drops the branch's value for it.
+
+        The check runs after the decisions are validated, so a malformed or stale request answers
+        as it would for any caller (`400`, `409 STALE_REVISION`), and before the required-decision
+        check, so `409 DISPOSITION_REQUIRED` always names an entry the caller can see. The message
+        is fixed and names no entry, field or value: someone who can see every line must commit the
+        pull. Because such a commit is refused, `applied[]` never holds an entry on a line hidden
+        from the caller.
       parameters:
         - $ref: '#/components/parameters/SourceId'
       requestBody:
@@ -2571,7 +2636,7 @@ paths:
         | `root-version-differs` | The two sides resolve **different root revisions**. One entry per comparison, never one per edge. |
         | `member-added` | The correlation key is present on the **right** and absent on the left. |
         | `member-removed` | The correlation key is present on the **left** and absent on the right. |
-        | `member-differs` | Present on both, content disagrees. `differingFields[]` names what differs: `quantity`, `findNumber` and `childRevision` by those names, and any other line field by its API name. |
+        | `member-differs` | Present on both, content disagrees in any field of the line field set, whether or not the caller may read it. `differingFields[]` names what differs that the caller may read: `quantity`, `findNumber` and `childRevision` by those names, and any other line field by its API name. It is empty, with `hasHiddenDifferences: true`, when only fields the caller may not read differ. |
         | `member-unchanged` | Present on both and identical. **Emitted only when `includeUnchanged=true`.** |
 
         One entry per correlation key, always — which is why `member-differs` carries a list rather
@@ -2640,7 +2705,10 @@ paths:
         caller gets: an entry on a line the caller cannot see, on either side, is left out and not
         counted, and `hasHiddenLines` is then `true`. `identical` reads the same entries, while
         entry kinds and `entryId`s are decided over both whole sides and are the same for every
-        caller (see [Lines a reader cannot see](#section/Lines-a-reader-cannot-see)).
+        caller (see [Lines a reader cannot see](#section/Lines-a-reader-cannot-see)). A kind is
+        decided on every line field, including fields the caller may not read, so a pair that
+        differs only in such a field counts as `differing` for every caller and makes `identical`
+        false; there is no comparison-wide flag for it, only the entry's `hasHiddenDifferences`.
 
         ## Ordering and paging
 
@@ -2650,13 +2718,15 @@ paths:
         comparison is read against a tree, and hash order scatters siblings.
 
         Entries come in pages of `limit` (default 200); follow `page.nextCursor` for the rest. Each
-        page continues after the last entry the previous page returned, and the positions and their
-        values are fixed by the state the first page resolved, so an edit saved between pages does
-        not show on later pages. An item renamed between pages can still move an entry across the
-        page boundary, because entries are ordered by path, so that one entry may be skipped or
-        repeated; without such a rename, none is. A page also holds at most about 2,000,000
+        page continues just after the last entry the previous page returned, found by its `entryId`
+        wherever it now sorts, and the positions and their values are fixed by the state the first
+        page resolved, so an edit saved between pages does not show on later pages. An item renamed
+        between pages can still move an entry across the page boundary, because entries are ordered
+        by path, so one nearby entry may be skipped or repeated; without such a rename, none is.
+        When no entry carries the cursor's `entryId` any more, the page resumes at the position
+        that entry held. A page also holds at most about 2,000,000
         characters of line values, so it can hold fewer entries than `limit`. A comparison page
-        has no `lineFields`; each entry's `differingFields` names the fields that differ. The
+        has no `lineFields`; each entry's `differingFields` names the readable fields that differ. The
         default page size is **not**
         raised by `includeUnchanged=true`, deliberately: a 500-edge BOM comes back over three
         pages rather than as one response an order of magnitude larger than the caller expected.
@@ -2966,9 +3036,13 @@ components:
         `page.nextCursor` from the previous page. The cursor carries the request it continues, so
         every other parameter except `limit` is ignored beside it, and the page continues the state
         the first one resolved, so an edit saved between pages does not show on later pages.
-        Opaque; never expires; never parse it. Cursors begin `c2.`. A cursor this endpoint did not
-        issue for this record, or one in an older format, is `400 INVALID_REQUEST`
-        (`(not a token this API issued)`); start the read again without it.
+        Opaque; never expires; never parse it. Cursors begin `c3.`. A cursor holds identities and
+        positions only, never an item number, name, revision label or line value; the next page
+        resumes just after the last row, line or entry returned, found by its identity, or at the
+        position it held when it is gone (see
+        [Paging, row identity and snapshots](#section/Paging-row-identity-and-snapshots)). A cursor
+        this endpoint did not issue for this record, or one in an older format (`c2.` or earlier),
+        is `400 INVALID_REQUEST` (`(not a token this API issued)`); start the read again without it.
       schema:
         type: string
 
@@ -3323,14 +3397,14 @@ components:
         nextCursor:
           oneOf: [{ type: string }, { type: 'null' }]
           description: Send as `cursor` for the next page. Null exactly when `hasMore` is false. Opaque.
-          examples: ['c2.YTBCZzgwMDAwMDBBYjEyfDUwMA']
+          examples: ['c3.YTBCZzgwMDAwMDBBYjEyfDUwMA']
 
     RowRedline:
       type: object
       description: |
         How a row differs from the `compare` target — read as **this tree against the target**.
         See the branch tree read for the full rules.
-      required: [status, changedFields, oldValues, entryId]
+      required: [status, changedFields, hasHiddenDifferences, oldValues, entryId]
       properties:
         status:
           type: string
@@ -3339,7 +3413,8 @@ components:
             - `added` — this tree has the row; the target does not.
             - `removed` — the target has the row; this tree does not (rendered from the target,
               under every occurrence of its parent item in this tree), or this tree excluded it.
-            - `modified` — both have it, and `changedFields` differ.
+            - `modified` — both have it, and some field of the line field set differs, whether
+              or not the caller may read it. `changedFields` names the ones they may read.
             - `unchanged` — both have it, identical.
         changedFields:
           type: array
@@ -3347,13 +3422,26 @@ components:
             On `modified`, which values differ: `quantity`, `findNumber` and `childRevision` by
             those names, in that order, then any other line field in `detail.fields` (the readable
             fields a branch can override, and formulas) by its API name. Empty otherwise.
+
+            Names only fields the caller may read, so it can be **empty on `modified`** when only
+            fields the caller may not read differ; `hasHiddenDifferences` is then `true`.
           items:
             type: string
           examples:
             - [quantity, PDLM__Notes__c]
+        hasHiddenDifferences:
+          type: boolean
+          default: false
+          description: |
+            True when a field the caller may not read also differs from the target. The status is
+            decided on every field of the line field set for every caller, so a row that differs
+            only in such a field is `modified` with an empty `changedFields` and
+            `hasHiddenDifferences: true`. It names no field and carries no value. Always present,
+            `false` when nothing hidden differs.
+          examples: [false]
         oldValues:
           type: object
-          description: On `modified`, the **target's** value of each changed `quantity`, `findNumber` and child revision, keyed `quantity`, `findNumber` and `childItemRevisionId`; empty otherwise. Other changed line fields have no entry here; the target's value is in the comparison's entry. The `quantity` or `findNumber` value is null for a caller without field Read on `Quantity__c` or `Find_Number__c`.
+          description: On `modified`, the **target's** value of each changed `quantity`, `findNumber` and child revision, keyed `quantity`, `findNumber` and `childItemRevisionId`; empty otherwise. A key is present only for a field `changedFields` names, so a caller without field Read on `Quantity__c` or `Find_Number__c` never gets a `quantity` or `findNumber` key. Other changed line fields have no entry here; the target's value is in the comparison's entry.
           additionalProperties: true
           examples:
             - { quantity: 2 }
@@ -4255,7 +4343,7 @@ components:
 
     PullPreview:
       type: object
-      required: [status, jobId, sourceId, branchId, sourceType, currentSourceVersion, hasChanges, summary, entries, warnings, hasHiddenLines, page, previewId, diffFingerprint, generatedAt]
+      required: [status, jobId, sourceId, branchId, sourceType, currentSourceVersion, hasChanges, summary, entries, warnings, hasHiddenLines, canCommit, cannotCommitCode, page, previewId, diffFingerprint, generatedAt]
       properties:
         status:
           allOf: [{ $ref: '#/components/schemas/OutputStatus' }]
@@ -4314,6 +4402,27 @@ components:
             is checked against the same diff whoever previewed it. Always present, `false` when
             nothing was left out. See [Lines a reader cannot see](#section/Lines-a-reader-cannot-see).
           examples: [false]
+        canCommit:
+          type: boolean
+          default: true
+          description: |
+            False when an entry was left out because its line is hidden from the caller
+            (`hasHiddenLines` is then `true`), and only then: a commit of this pull by this caller
+            would be refused `403 HIDDEN_CONTENT`, and someone who can see every line must commit
+            it instead. A change to a field the caller cannot read does not make it false. It
+            describes the whole diff, not this page. `true` does not promise that the commit
+            succeeds: it says nothing about staleness, required decisions, or the field-level Edit
+            some decisions need on the values they write (`403 FORBIDDEN`). Always present, `true`
+            by default.
+          examples: [true]
+        cannotCommitCode:
+          oneOf: [{ type: string }, { type: 'null' }]
+          description: |
+            The error code a commit by this caller would answer when `canCommit` is false:
+            `HIDDEN_CONTENT`, the only value in this version. Null when `canCommit` is true. The
+            values are `RestError.code`'s vocabulary, left a plain string so a code added later
+            never makes a preview fail validation in an older client.
+          examples: [null, HIDDEN_CONTENT]
         page: { $ref: '#/components/schemas/PageInfo' }
         previewId:
           type: string
@@ -4808,9 +4917,9 @@ components:
 
             `member-add-converged` reports `action: "retired"`; see the endpoint description.
 
-            An entry on a line the committing caller cannot see is applied but left out of this
-            array, as it was left out of their preview. There is no `hasHiddenLines` here; the
-            preview carried it.
+            It never holds an entry on a line the committing caller cannot see: a commit with such
+            an entry is refused `403 HIDDEN_CONTENT` before anything is written. There is no
+            `hasHiddenLines` here.
           items: { $ref: '#/components/schemas/AppliedEntry' }
 
     AppliedEntry:
@@ -5054,7 +5163,7 @@ components:
         types are shared deliberately: `MemberTarget`, `MemberState`, `PathSegment` and
         `AssemblyEdgeDetail` describe where a member sits and how one side renders it, which is
         identical work in both features. Only the envelope differs.
-      required: [entryId, kind, differingFields, message, target]
+      required: [entryId, kind, differingFields, hasHiddenDifferences, message, target]
       properties:
         entryId:
           type: string
@@ -5079,6 +5188,11 @@ components:
             `member-differs`; **empty on every other kind** — empty rather than null, so a client
             can iterate unconditionally. Each side's `detail.fields` holds the values.
 
+            Names only fields the caller may read: `quantity` and `findNumber` need field Read on
+            `Quantity__c` and `Find_Number__c`, and any other line field field Read on it
+            (`childRevision` is always named). So it can be **empty on `member-differs`**, when
+            only fields the caller may not read differ; `hasHiddenDifferences` is then `true`.
+
             Provenance is deliberately not among them: each side's state already publishes it, and
             a provenance-only difference is not a content difference.
           items:
@@ -5086,6 +5200,17 @@ components:
           examples:
             - [quantity, childRevision]
             - [PDLM__Notes__c]
+        hasHiddenDifferences:
+          type: boolean
+          default: false
+          description: |
+            True when a field the caller may not read also differs between the two sides. The
+            entry's kind is decided on every field of the line field set for every caller, so a
+            pair that differs only in such a field is `member-differs` with an empty
+            `differingFields` and `hasHiddenDifferences: true`. It names no field and carries no
+            value. Always present, `false` on every entry where nothing hidden differs, and on
+            every kind but `member-differs`. There is no such flag on the whole comparison.
+          examples: [false]
         message:
           type: string
           description: Human-readable, from a Custom Label, with the member's own item number appended. Translated; switch on `kind`, never on text.
@@ -5185,7 +5310,8 @@ components:
              PARENT_NOT_IN_BRANCH, UNSUPPORTED_CI_TYPE, PROVENANCE_INVALID, CANDIDATE_ROOT_MISMATCH,
              AMBIGUOUS_CORRELATION, REVISION_ITEM_MISMATCH, REVISION_CHOICE_REQUIRED,
              BATCH_TOO_LARGE, STRUCTURE_TOO_LARGE, ASOF_IN_FUTURE, ASOF_INVALID, NOT_EDITABLE,
-             INVALID_REQUEST, NOT_FOUND, FORBIDDEN, FEATURE_NOT_ENABLED, INTERNAL_ERROR]
+             INVALID_REQUEST, NOT_FOUND, FORBIDDEN, HIDDEN_CONTENT, FEATURE_NOT_ENABLED,
+             INTERNAL_ERROR]
           examples: ['NOT_RELEASED']
         message:
           type: string
@@ -5214,9 +5340,10 @@ components:
         | `FEATURE_NOT_ENABLED` | configuration management is not enabled for the org; every `/site-bom` path answers this |
         | `FORBIDDEN` | the caller lacks `Propel_Configuration_Management` (every path), or lacks `Propel_Configuration_Management_Edit` on a write (Site BOM create, delta batch, pull preview, pull commit, baseline cut), refused before the body is read |
         | `FORBIDDEN` | a write to a branch the caller can see but not edit |
-        | `FORBIDDEN` | a line value written to an `Assembly__c` field the caller has no field-level Edit on (per operation) |
+        | `FORBIDDEN` | a line value written to an `Assembly__c` field the caller has no field-level Edit on (per operation in a delta batch; the whole commit when a pull's decision writes the value) |
         | `FORBIDDEN` | an object or field read grant this endpoint requires is missing |
         | `FORBIDDEN` | no object Read on `Item__c` on a read that resolves a structure, or on `Item__c` or `Assembly__c` on a read that lists lines or a delta batch with operations; refused before anything is shown (see [Lines a reader cannot see](#section/Lines-a-reader-cannot-see)) |
+        | `HIDDEN_CONTENT` | a pull commit with an entry on a line hidden from the caller, refused before anything is written; no other request answers it. A preview's `canCommit` says so in advance. See the [commit](#operation/commitSiteBomPull) |
 
         A field-level denial on a read is also answered 403: every read on this path uses a fixed
         set of fields, so when a query fails, missing field access is far and away the likeliest
@@ -5240,6 +5367,11 @@ components:
               value:
                 code: FORBIDDEN
                 message: 'You do not have permission to perform this action. (You do not have edit access to this configuration, so it cannot be changed.)'
+            hiddenContentPull:
+              summary: A pull commit with an entry on a line hidden from the caller
+              value:
+                code: HIDDEN_CONTENT
+                message: 'This change touches content you cannot see, so someone who can see all of it must make it.'
             notEnabled:
               value:
                 code: FEATURE_NOT_ENABLED
@@ -5341,7 +5473,7 @@ components:
         | code | Cause | Remedy |
         |---|---|---|
         | `STALE_REVISION` | `diffFingerprint` or `previewId` mismatch (a `previewId` in an older format included), or an `entryId` that no longer names an entry in the freshly re-resolved diff | re-run `pull-preview` and resubmit |
-        | `DISPOSITION_REQUIRED` | a `claim-orphaned` entry has no decision — the only kind that can raise it. (A live `replace` substitute whose superseded line upstream keeps is `claim-retained` and never raises it.) The detail names the entry's `entryId` and label; when the entry is on a line the committer cannot see, it is a fixed message instead that names no entry, line or item | supply one for every required entry; for a line the committer cannot see, someone who can see it must commit the pull |
+        | `DISPOSITION_REQUIRED` | a `claim-orphaned` entry has no decision — the only kind that can raise it. (A live `replace` substitute whose superseded line upstream keeps is `claim-retained` and never raises it.) The detail names the entry's `entryId` and label. It always names an entry the committer can see: a commit with an entry on a line they cannot see is refused `403 HIDDEN_CONTENT` first | supply one for every required entry |
         | `NOT_RELEASED` / `CANDIDATE_NOT_NEWER` | revalidated at commit time and no longer qualifies | pick another candidate |
         | `CONCURRENT_WRITE` | another transaction — a delta batch or another commit — held the branch's write lock for the whole wait (about 10 seconds); the server does not retry | send the same request again |
       content:
@@ -5356,11 +5488,6 @@ components:
               value:
                 code: DISPOSITION_REQUIRED
                 message: 'This pull orphans a claim you made. Choose to keep it as branch-owned content or remove it before committing. (f4880c6b3e1a9d75, Harness-011)'
-            dispositionRequiredHiddenLine:
-              summary: The undecided orphaned claim is on a line the committer cannot see
-              value:
-                code: DISPOSITION_REQUIRED
-                message: 'This pull orphans a claim you made. Choose to keep it as branch-owned content or remove it before committing. (The claim is on a line you cannot see, so someone who can see that line must commit this pull.)'
 
     PullUnprocessable:
       description: |
@@ -5715,7 +5842,7 @@ components:
         page:
           limit: 2
           hasMore: true
-          nextCursor: 'c2.YTBCZzgwMDAwMDBBYjExfDJ8czE'
+          nextCursor: 'c3.YTBCZzgwMDAwMDBBYjExfDJ8czE'
 
     BranchTreeChildren:
       summary: Expanding one row
@@ -5863,6 +5990,7 @@ components:
             redline:
               status: modified
               changedFields: [quantity]
+              hasHiddenDifferences: false
               oldValues: { quantity: 1 }
               entryId: '7b31c0d5e9a24f18'
           - rowKey: a0Bg8000000Ab11
@@ -5898,6 +6026,7 @@ components:
             redline:
               status: unchanged
               changedFields: []
+              hasHiddenDifferences: false
               oldValues: {}
               entryId: null
           - rowKey: a0Bg8000000Ab12
@@ -5933,6 +6062,7 @@ components:
             redline:
               status: removed
               changedFields: []
+              hasHiddenDifferences: false
               oldValues: {}
               entryId: '9d24e6b07a1fc583'
           - rowKey: qT7wKx2LmZ0dR5vA
@@ -5968,6 +6098,7 @@ components:
             redline:
               status: added
               changedFields: []
+              hasHiddenDifferences: false
               oldValues: {}
               entryId: '6e0a8c31f5b97d42'
         warnings: []
@@ -7087,6 +7218,8 @@ components:
                 findNumber: 60
         warnings: []
         hasHiddenLines: false
+        canCommit: true
+        cannotCommitCode: null
         page:
           limit: 200
           hasMore: false
@@ -7254,6 +7387,8 @@ components:
                 findNumber: 20
         warnings: []
         hasHiddenLines: false
+        canCommit: true
+        cannotCommitCode: null
         page:
           limit: 200
           hasMore: false
@@ -7447,6 +7582,8 @@ components:
                 findNumber: 20
         warnings: []
         hasHiddenLines: false
+        canCommit: true
+        cannotCommitCode: null
         page:
           limit: 200
           hasMore: false
@@ -7481,6 +7618,8 @@ components:
         entries: []
         warnings: []
         hasHiddenLines: false
+        canCommit: true
+        cannotCommitCode: null
         page:
           limit: 200
           hasMore: false
@@ -7557,10 +7696,12 @@ components:
               path: [{ ciKind: source, label: Assy-100, ciId: null, targetKey: null }]
         warnings: []
         hasHiddenLines: false
+        canCommit: true
+        cannotCommitCode: null
         page:
           limit: 2
           hasMore: true
-          nextCursor: 'c2.ZjQ4ODBjNmIzZTFhOWQ3NXwy'
+          nextCursor: 'c3.ZjQ4ODBjNmIzZTFhOWQ3NXwy'
         previewId: 'pv2.Xk3q9fA2c41ab7e0'
         diffFingerprint: 'sha256:9f2c41ab7e08d3b6'
         generatedAt: '2026-04-05T17:22:03.518Z'
@@ -7736,6 +7877,7 @@ components:
           - entryId: '0c7e5a3419f8b2d6'
             kind: root-version-differs
             differingFields: []
+            hasHiddenDifferences: false
             message: 'The two sides resolve the top-level assembly at different revisions. (Assy-100)'
             target:
               ciKind: source
@@ -7779,6 +7921,7 @@ components:
           - entryId: '7b31c0d5e9a24f18'
             kind: member-differs
             differingFields: [quantity, childRevision]
+            hasHiddenDifferences: false
             message: 'This member is on both sides, and its content differs. The listed fields are the ones that disagree. (Motor-002)'
             target:
               ciKind: assembly-edge
@@ -7824,6 +7967,7 @@ components:
           - entryId: 'c48d90f2a6e17b53'
             kind: member-removed
             differingFields: []
+            hasHiddenDifferences: false
             message: 'This member is present on the left side only. (Harness-011)'
             target:
               ciKind: assembly-edge
@@ -7853,6 +7997,7 @@ components:
           - entryId: 'af62b1085d3ce974'
             kind: member-added
             differingFields: []
+            hasHiddenDifferences: false
             message: 'This member is present on the right side only. (Panel-300)'
             target:
               ciKind: assembly-edge
@@ -7933,6 +8078,7 @@ components:
           - entryId: '0c7e5a3419f8b2d6'
             kind: root-version-differs
             differingFields: []
+            hasHiddenDifferences: false
             message: 'The two sides resolve the top-level assembly at different revisions. (Assy-100)'
             target:
               ciKind: source
@@ -7976,6 +8122,7 @@ components:
           - entryId: '7b31c0d5e9a24f18'
             kind: member-differs
             differingFields: [quantity, childRevision]
+            hasHiddenDifferences: false
             message: 'This member is on both sides, and its content differs. The listed fields are the ones that disagree. (Motor-002)'
             target:
               ciKind: assembly-edge
@@ -8022,6 +8169,7 @@ components:
           - entryId: '1e9f4a7c2b80d635'
             kind: member-unchanged
             differingFields: []
+            hasHiddenDifferences: false
             message: 'This member is on both sides and is identical. (Bracket-005)'
             target:
               ciKind: assembly-edge
@@ -8065,6 +8213,7 @@ components:
           - entryId: 'c48d90f2a6e17b53'
             kind: member-removed
             differingFields: []
+            hasHiddenDifferences: false
             message: 'This member is present on the left side only. (Harness-011)'
             target:
               ciKind: assembly-edge
@@ -8094,6 +8243,7 @@ components:
           - entryId: 'af62b1085d3ce974'
             kind: member-added
             differingFields: []
+            hasHiddenDifferences: false
             message: 'This member is present on the right side only. (Panel-300)'
             target:
               ciKind: assembly-edge
@@ -8172,6 +8322,7 @@ components:
           - entryId: '0c7e5a3419f8b2d6'
             kind: root-version-differs
             differingFields: []
+            hasHiddenDifferences: false
             message: 'The two sides resolve the top-level assembly at different revisions. (Assy-100)'
             target:
               ciKind: source
@@ -8215,6 +8366,7 @@ components:
           - entryId: '7b31c0d5e9a24f18'
             kind: member-differs
             differingFields: [quantity, childRevision]
+            hasHiddenDifferences: false
             message: 'This member is on both sides, and its content differs. The listed fields are the ones that disagree. (Motor-002)'
             target:
               ciKind: assembly-edge
@@ -8260,5 +8412,5 @@ components:
         page:
           limit: 2
           hasMore: true
-          nextCursor: 'c2.N2IzMWMwZDVlOWEyNGYxOHwy'
+          nextCursor: 'c3.N2IzMWMwZDVlOWEyNGYxOHwy'
         generatedAt: '2026-04-05T17:22:03.518Z'
