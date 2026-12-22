@@ -2472,7 +2472,7 @@
                 "type": "null"
               }
             ],
-            "description": "The `entryId` the comparison of the same pair gives this position, so the redline and the change list can be linked. Null on `unchanged` rows and on `REDLINE_AMBIGUOUS` rows. A row beneath a `removed` row is itself `removed`; it carries the comparison's entry for its position when the comparison reports that position as `member-added`, and is null when the comparison pairs that position elsewhere in this tree."
+            "description": "The `entryId` the comparison of the same pair gives this position, so the redline and the change list can be linked. Null on `unchanged` rows, on `REDLINE_AMBIGUOUS` rows, and on a row this tree excluded whose counterpart in the target is a line the caller cannot see. A row beneath a `removed` row is itself `removed`; it carries the comparison's entry for its position when the comparison reports that position as `member-added`, and is null when the comparison pairs that position elsewhere in this tree."
           }
         }
       },
@@ -2543,7 +2543,7 @@
                 "type": "null"
               }
             ],
-            "description": "How this row differs from the `compare` target. Null without `compare`."
+            "description": "How this row differs from the `compare` target. Null without `compare`, and on a row whose counterpart in the target is a line the caller cannot see, with `hasHiddenLines: true` on the page."
           },
           "targetKey": {
             "oneOf": [
