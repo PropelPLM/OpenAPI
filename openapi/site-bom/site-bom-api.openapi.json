@@ -3736,6 +3736,7 @@
           "kind",
           "decision",
           "availableActions",
+          "hasHiddenDifferences",
           "target"
         ],
         "properties": {
@@ -3795,6 +3796,14 @@
               }
             ],
             "description": "Present on `claim-*` kinds; null elsewhere. Distinguishes a claim created by\n**claiming** an upstream edge from one created by **replacing** it. Both dispose\nidentically; this exists so the UI can explain what is being orphaned.\n"
+          },
+          "hasHiddenDifferences": {
+            "type": "boolean",
+            "default": false,
+            "description": "True when `current` and `candidate` differ in a quantity or find number the caller may\nnot read, which both carry as `null`. It names no field and carries no value. Always\npresent, and `false` on an entry with one side only, where the whole line comes or goes.\nInformational only: it depends on the caller, so it is not covered by\n`diffFingerprint`, and it changes no `kind`, `decision` or `availableActions` and\nrefuses no commit.\n",
+            "examples": [
+              false
+            ]
           },
           "message": {
             "type": "string",
@@ -6547,6 +6556,7 @@
               ],
               "retargeted": null,
               "revisionAdvances": null,
+              "hasHiddenDifferences": false,
               "claimKind": "claim",
               "message": "The newer revision removes a member you changed. Choose whether to keep it as your own content or remove it.",
               "target": {
@@ -6590,6 +6600,7 @@
               "availableActions": [],
               "retargeted": null,
               "revisionAdvances": null,
+              "hasHiddenDifferences": false,
               "claimKind": null,
               "message": "The source assembly moves to a newer released revision.",
               "target": {
@@ -6617,6 +6628,7 @@
               "availableActions": [],
               "retargeted": null,
               "revisionAdvances": null,
+              "hasHiddenDifferences": false,
               "claimKind": null,
               "message": "This member resolves differently at the newer source timepoint. Nothing to decide: a revision is an outcome of the timepoint, not a value you can set.",
               "target": {
@@ -6678,6 +6690,7 @@
               ],
               "retargeted": false,
               "revisionAdvances": false,
+              "hasHiddenDifferences": false,
               "claimKind": "claim",
               "message": "Your change to this member is kept, and the newer revision's version of it is suppressed.",
               "target": {
@@ -6737,6 +6750,7 @@
               "availableActions": [],
               "retargeted": null,
               "revisionAdvances": null,
+              "hasHiddenDifferences": false,
               "claimKind": null,
               "message": "The newer revision adds this member. It comes in automatically.",
               "target": {
@@ -6780,6 +6794,7 @@
               "availableActions": [],
               "retargeted": null,
               "revisionAdvances": null,
+              "hasHiddenDifferences": false,
               "claimKind": null,
               "message": "The newer revision now supplies exactly what you added locally, so your local addition is retired automatically.",
               "target": {
@@ -6894,6 +6909,7 @@
               "availableActions": [],
               "retargeted": null,
               "revisionAdvances": null,
+              "hasHiddenDifferences": false,
               "claimKind": null,
               "message": "The source assembly moves to a newer released revision.",
               "target": {
@@ -6923,6 +6939,7 @@
               ],
               "retargeted": true,
               "revisionAdvances": false,
+              "hasHiddenDifferences": false,
               "claimKind": "claim",
               "message": "Your change to this member is kept, and the newer revision's version of it is suppressed.",
               "target": {
@@ -6984,6 +7001,7 @@
               ],
               "retargeted": null,
               "revisionAdvances": true,
+              "hasHiddenDifferences": false,
               "claimKind": "claim",
               "message": "The newer revision now matches your change to this member, so your change no longer alters anything.",
               "target": {
@@ -7100,6 +7118,7 @@
               ],
               "retargeted": true,
               "revisionAdvances": false,
+              "hasHiddenDifferences": false,
               "claimKind": "claim",
               "message": "Your change to this member is kept, and the newer revision's version of it is suppressed.",
               "target": {
@@ -7161,6 +7180,7 @@
               ],
               "retargeted": null,
               "revisionAdvances": null,
+              "hasHiddenDifferences": false,
               "claimKind": null,
               "message": "The newer revision adds a member this branch already provides itself. Your own version is kept.",
               "target": {
@@ -7222,6 +7242,7 @@
               ],
               "retargeted": null,
               "revisionAdvances": false,
+              "hasHiddenDifferences": false,
               "claimKind": "claim",
               "message": "The newer revision now matches your change to this member, so your change no longer alters anything.",
               "target": {
@@ -7380,6 +7401,7 @@
                 "convert-to-native",
                 "remove"
               ],
+              "hasHiddenDifferences": false,
               "claimKind": "claim",
               "message": "The newer revision removes a member you changed. Choose whether to keep it as your own content or remove it.",
               "target": {
@@ -7403,6 +7425,7 @@
               "kind": "source-version-advance",
               "decision": "informational",
               "availableActions": [],
+              "hasHiddenDifferences": false,
               "message": "The source assembly moves to a newer released revision.",
               "target": {
                 "ciKind": "source",
