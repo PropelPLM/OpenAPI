@@ -245,16 +245,13 @@ info:
       `changedFields` name only the fields the caller may read, so they can be empty on such an
       entry, and `hasHiddenDifferences` is then `true`. No value of a field the caller may not
       read is returned.
-    - **A row the caller cannot fully read can still be refused.** A delta `revert` of a row whose
-      values as the branch stores them hold a value or a cleared override in a line field the caller may not read,
-      quantity and find number included, is refused `403 HIDDEN_CONTENT` (a value the row shows
-      only because its eBOM line holds it does not count, nor does a formula);
-      so is an `exclude` of such a row by a caller without the eBOM's BOM-edit right for the line
-      (see the [delta endpoint](#operation/applyDeltaBatch)). A pull preview says whether the
-      caller may commit it (`canCommit`), and a commit that would change a line hidden from the
-      caller or a value they may not read is refused `403 HIDDEN_CONTENT` (see the
-      [commit](#operation/commitSiteBomPull)). The refusal is a fixed message that names no field,
-      line or value.
+    - **A line the caller can see but not fully read can still be changed.** Edit access to the
+      branch is enough to exclude, restore or revert it, or to pull a change to it, whether or not
+      the caller may read every field on it, as deleting an eBOM line checks access to the record
+      and not to its fields. Only a value the caller sends needs field-level Edit
+      (`403 FORBIDDEN`). Excluding a visible line that has lines hidden beneath it is allowed too.
+      A pull preview says whether an entry on a hidden line stops the caller from committing the
+      pull (`canCommit`).
     - **Object access the hiding needs.** Every read that resolves a structure needs object Read on
       `Item__c`, and every read that lists lines, and a delta batch with operations, also needs
       object Read on `Assembly__c`. Without either, the request is refused `403 FORBIDDEN` before
@@ -1233,10 +1230,10 @@ paths:
         | `claim` | `targetKey`, and **exactly one of** `childItemRevisionId` \| `trackChildRevision: true` | Takes one live eBOM line into the branch as a copy-on-write claim, so the branch can diverge from it. Copies quantity and find number as they stand; the child revision is the caller's choice — a chosen revision **pins** it, `trackChildRevision: true` **tracks** the source line at T_R. Writes the line's branch row (`Branch_CI__c`) and one log row. |
         | `update` | `targetKey`; **at least one of** `quantity`, `findNumber`, a `fields` pair, `childItemRevisionId`, `trackChildRevision: true`; optional `autoClaim` and the `expect*` fields | Revises a branch-owned edge. Omitted fields keep the row's value. It appends a new log row that supersedes the row's current one. A `childItemRevisionId` different from the one the row **stores** pins it to that revision; `trackChildRevision: true` clears a stored revision. With `autoClaim: true` it also claims a `base` edge first (see `DeltaOperation.autoClaim`). |
         | `add` | `parentItemId`, `childItemId`, `quantity` (positive); optional `findNumber`, `childItemRevisionId`, `fields` | Adds a part the eBOM never supplied — packaging, fixtures, consumables. Provenance `new`. Without `findNumber` the line has no find number. The child **floats** at `asOf`, unless `childItemRevisionId` pins it. A line cannot appear twice under one parent: if the branch already holds a row for the pair (its own earlier `add`, or a claim or exclusion of an eBOM line with no secondary unique key), the add is refused `409 ALREADY_PRESENT` (change it with `update`) or, when that row is excluded, `409 ALREADY_EXCLUDED` (`restore` it). |
-        | `exclude` | `targetKey` | Tombstones a row. **No cascade is written** — the descendant prune is computed at read time, because a descendant still supplied through another path must survive. A row whose stored values hold a value or a cleared override the caller cannot read needs the eBOM's BOM-edit right (`403 HIDDEN_CONTENT`; see "Rows storing a value the caller cannot read"). |
+        | `exclude` | `targetKey` | Tombstones a row. **No cascade is written** — the descendant prune is computed at read time, because a descendant still supplied through another path must survive. It needs only edit access to the branch, whether or not the caller can read every field on the row, and it is allowed on a visible row that has lines hidden beneath it. |
         | `restore` | `targetKey` | Lifts an exclusion. When the exclusion superseded a branch row, `restore` appends a row that copies that row's values, claim and chosen revision, so the line renders as it did before. When it superseded none (a `base` row excluded without being claimed), it appends a revert, and the line falls back to what its source supplies. |
         | `replace` | `targetKey`, `newChildItemId`, `quantity` (positive); optional `findNumber`, `childItemRevisionId`, `fields` | Substitutes a different child for the one a source line supplies, **recording that it is a substitution**, so the pair does not read as an unrelated removal plus an unrelated addition. Without `findNumber` the substitute keeps the replaced line's find number. The substitute floats at `asOf` unless `childItemRevisionId` pins it. `targetKey` names a `base` or claimed row, including a claimed row whose eBOM line a pull removed (rendered under `ci-<Branch_CI__c Id>`). A row the branch added, or a substitute, is refused `400 INVALID_REQUEST`. |
-        | `revert` | `targetKey` | Discards the branch's claim so the row falls back to what its source supplies. Nothing is deleted: the revert is recorded in the branch log, and the branch content for the row stops applying. Refused `403 HIDDEN_CONTENT` on a row whose stored values hold a value or a cleared override the caller cannot read (see "Rows storing a value the caller cannot read"). |
+        | `revert` | `targetKey` | Discards the branch's claim so the row falls back to what its source supplies. Nothing is deleted: the revert is recorded in the branch log, and the branch content for the row stops applying. It needs only edit access to the branch: the branch's own values are dropped, including any in a field the caller cannot read. |
         | `convert-to-native` | `targetKey`, and **exactly one of** `childItemRevisionId` \| `trackChildRevision: true` | Severs a claiming edge's link to the source it claims: same quantity and find number, but now branch-owned in its own right (`provenance` flips `claiming` → `new`). The child revision is the caller's choice — a chosen revision is stamped on, `trackChildRevision: true` floats at `asOf`. |
 
         ### `update` in detail
@@ -1384,7 +1381,9 @@ paths:
         Writing a line value also requires field-level Edit on that `Assembly__c` field, the
         `quantity` and `findNumber` aliases included. The configuration management permission
         sets grant Read on `Assembly__c` and its fields, not Edit, so a user who edits Site BOM
-        values also needs field Edit from a core Propel permission set.
+        values also needs field Edit from a core Propel permission set. Field access is checked only
+        for the values an operation sends: a field the caller cannot read never refuses an
+        operation that sends no value for it.
 
         A batch with operations also needs object Read on `Item__c` and `Assembly__c`, to tell
         which lines the caller can see; without either it is refused `403 FORBIDDEN`. An operation
@@ -1394,30 +1393,6 @@ paths:
         lines hidden from the caller supply answers `PARENT_NOT_IN_BRANCH`. Every other refusal is
         decided over the whole configuration, so it is the same for every caller (see
         [Lines a reader cannot see](#section/Lines-a-reader-cannot-see)).
-
-        ### Rows storing a value the caller cannot read
-
-        A row the caller can see may still store a value in a field of the line field set they may
-        not read. Two operations on such a row are guarded, each with a per-operation
-        **`403 HIDDEN_CONTENT`**. Only what the branch stores for the row counts: a claim's or a
-        substitute's overrides, or any value of a line the branch added, which stores all of its
-        own. A value the row shows only because its eBOM line holds it does not count, nor does a
-        formula, and a row the branch stores nothing for (a line it never changed) stores no such
-        value. A cleared field counts as stored too: the clear hides the eBOM line's value, and
-        discarding it would show that value again unseen. A claim currently stores the quantity and
-        find number of the line it takes over, so those count on a claimed row.
-
-        | `op` | Refused when |
-        |---|---|
-        | `revert` | the row stores a value, or a clear, in any line field the caller lacks field Read on, `Quantity__c` and `Find_Number__c` included. Discarding the row's assertions would discard an override the caller cannot see; a value the eBOM line holds stays, and the reverted row shows it again. |
-        | `exclude` | the row stores such a value or clear **and** the caller lacks the eBOM's BOM-edit right for the line: object Create, Edit and Delete on `Assembly__c`, and edit access to the item revision the line's parent renders. A line the branch added has no eBOM record, so it needs edit access to every revision its parent item renders. An exclusion keeps the row's values, and `restore` brings them back, so it asks what the eBOM asks of someone who removes a line. |
-
-        It is each operation's **last** check, after every other guard, so every other refusal is
-        the same for every caller. The message is a fixed label that names no field, line or
-        value. Under `atomic: true` a batch whose first failure is this one answers `403` with
-        every failure in `failures[]`; under `atomic: false` the operation fails with
-        `errorCode: HIDDEN_CONTENT` in a `200`. Excluding a visible row with lines hidden beneath
-        it stays allowed, and so does any operation for a caller who may read every line field.
       parameters:
         - $ref: '#/components/parameters/BranchId'
       requestBody:
@@ -2215,15 +2190,17 @@ paths:
 
         ## Whether this caller may commit: `canCommit`
 
-        `canCommit` is `false`, with `cannotCommitCode: HIDDEN_CONTENT`, when the commit by this
-        caller would be refused `403 HIDDEN_CONTENT` for something the preview can see: an entry
-        was left out because its line is hidden from the caller (`hasHiddenLines`), or a change
-        anywhere in the diff touches quantity or find number and the caller lacks field Read on
-        `Quantity__c` or `Find_Number__c`. It describes the whole diff, not this page, and is the
-        same on every page. It says nothing about staleness or required decisions. A commit can
-        still be refused `HIDDEN_CONTENT` after `canCommit: true`, for a `remove`, `release` or
-        `use-source-line` decision on a row whose stored values hold a value or a cleared override in a line field the
-        caller cannot read, which the preview cannot foresee.
+        `canCommit` is `false`, with `cannotCommitCode: HIDDEN_CONTENT`, when an entry was left out
+        because its line is hidden from the caller (`hasHiddenLines`), and only then. The commit by
+        this caller would be refused `403 HIDDEN_CONTENT`. A change to a field the caller cannot
+        read does not affect it: the value is left out of the preview, and the caller may still
+        commit the pull. `canCommit` describes the whole diff, not this page, and is the same on
+        every page.
+
+        `canCommit: true` does not promise that the commit succeeds. It says nothing about
+        staleness or required decisions, nor about the field-level Edit that some decisions need on
+        the values they write (`403 FORBIDDEN`; see the
+        [commit](#operation/commitSiteBomPull)).
 
         ## Access
 
@@ -2352,7 +2329,6 @@ paths:
         | A decision whose `action` its entry does not offer | `400 INVALID_REQUEST` — `entryId <id> is <kind>, which offers no <action> decision`. |
         | A `convert-to-native` decision with neither or both of `childItemRevisionId` / `trackChildRevision: true` | `422 REVISION_CHOICE_REQUIRED` — the whole commit is rejected before any delta or acceptance is written. |
         | `childItemRevisionId`, or `trackChildRevision: true`, beside any action but `convert-to-native` | `400 INVALID_REQUEST`. `trackChildRevision: false` chooses nothing and is accepted beside every action. |
-        | A `remove`, `release` or `use-source-line` decision on a row whose stored values hold a value or a cleared override in a line field the caller cannot read | `403 HIDDEN_CONTENT` — the whole commit is rejected before anything is written (see "Content the caller cannot see"). |
 
         | action | On | Effect |
         |---|---|---|
@@ -2454,32 +2430,29 @@ paths:
         Requires both configuration management custom permissions (see
         [Permissions](#section/Permissions)), checked **before the body is read**, and edit access
         to the branch record: a caller who can see the branch but not edit it is refused
-        `403 FORBIDDEN`. An `accept-fields` decision that writes a line value also needs
-        field-level Edit on that `Assembly__c` field, as a delta `update` does.
+        `403 FORBIDDEN`. A decision that writes line values also needs field-level Edit on each of
+        those `Assembly__c` fields, as a delta operation that sends them does, or the commit is
+        refused `403 FORBIDDEN`: an `accept-fields` decision for the values it takes, and a decision
+        that keeps a line the source removed by adding it to the branch as a new line, for the
+        values of that line. The preview's `canCommit` does not foresee this refusal, because it
+        depends on the decisions sent. No other decision needs access to the line's fields.
 
-        ## Content the caller cannot see
+        ## Lines the caller cannot see
 
-        A commit is refused **`403 HIDDEN_CONTENT`**, before anything is written, when it would
-        change what the caller cannot see:
+        A commit is refused **`403 HIDDEN_CONTENT`**, before anything is written, when an entry of
+        the diff is on a line hidden from the caller, on either side, an undecided `claim-orphaned`
+        entry included (see [Lines a reader cannot see](#section/Lines-a-reader-cannot-see)). The
+        preview's `canCommit` says so in advance.
 
-        - an entry of the diff is on a line hidden from the caller, on either side — an undecided
-          `claim-orphaned` entry included (see
-          [Lines a reader cannot see](#section/Lines-a-reader-cannot-see));
-        - a change the commit applies touches quantity or find number, and the caller lacks field
-          Read on `Quantity__c` or `Find_Number__c`; or
-        - a `remove`, `release` or `use-source-line` decision addresses a row whose values as the
-          branch stores them hold a value or a cleared override in a line field the caller cannot read, quantity and
-          find number included (a value the row shows only because the source's line holds it
-          does not count, nor does a formula).
+        A field the caller cannot read refuses nothing, whether the source changes it or a
+        `remove`, `release` or `use-source-line` decision drops the branch's value for it.
 
-        It is checked after the decisions are validated, so a malformed or stale request answers
+        The check runs after the decisions are validated, so a malformed or stale request answers
         as it would for any caller (`400`, `409 STALE_REVISION`), and before the required-decision
         check, so `409 DISPOSITION_REQUIRED` always names an entry the caller can see. The message
-        is fixed and names no entry, field or value: someone who can see all of the content must
-        commit the pull. The preview's `canCommit` reports the first two cases in advance; the
-        third depends on the decisions sent, so it can still be refused after `canCommit: true`.
-        Because such a commit is refused, `applied[]` never holds an entry on a line hidden from
-        the caller.
+        is fixed and names no entry, field or value: someone who can see every line must commit the
+        pull. Because such a commit is refused, `applied[]` never holds an entry on a line hidden
+        from the caller.
       parameters:
         - $ref: '#/components/parameters/SourceId'
       requestBody:
@@ -4433,15 +4406,14 @@ components:
           type: boolean
           default: true
           description: |
-            False when a commit of this pull by this caller would be refused `403 HIDDEN_CONTENT`
-            for something the preview can see: an entry was left out because its line is hidden
-            from the caller (`hasHiddenLines` is then `true`), or a change anywhere in the diff
-            touches quantity or find number and the caller lacks field Read on `Quantity__c` or
-            `Find_Number__c`. Someone who can see all of it must commit the pull instead. It
-            describes the whole diff, not this page, and says nothing about staleness or required
-            decisions. `true` does not promise the commit: a `remove`, `release` or
-            `use-source-line` decision on a row whose stored values hold a value or a cleared override in a line field
-            the caller cannot read is still refused `HIDDEN_CONTENT` at commit. Always present, `true` by default.
+            False when an entry was left out because its line is hidden from the caller
+            (`hasHiddenLines` is then `true`), and only then: a commit of this pull by this caller
+            would be refused `403 HIDDEN_CONTENT`, and someone who can see every line must commit
+            it instead. A change to a field the caller cannot read does not make it false. It
+            describes the whole diff, not this page. `true` does not promise that the commit
+            succeeds: it says nothing about staleness, required decisions, or the field-level Edit
+            some decisions need on the values they write (`403 FORBIDDEN`). Always present, `true`
+            by default.
           examples: [true]
         cannotCommitCode:
           oneOf: [{ type: string }, { type: 'null' }]
@@ -5368,11 +5340,10 @@ components:
         | `FEATURE_NOT_ENABLED` | configuration management is not enabled for the org; every `/site-bom` path answers this |
         | `FORBIDDEN` | the caller lacks `Propel_Configuration_Management` (every path), or lacks `Propel_Configuration_Management_Edit` on a write (Site BOM create, delta batch, pull preview, pull commit, baseline cut), refused before the body is read |
         | `FORBIDDEN` | a write to a branch the caller can see but not edit |
-        | `FORBIDDEN` | a line value written to an `Assembly__c` field the caller has no field-level Edit on (per operation) |
+        | `FORBIDDEN` | a line value written to an `Assembly__c` field the caller has no field-level Edit on (per operation in a delta batch; the whole commit when a pull's decision writes the value) |
         | `FORBIDDEN` | an object or field read grant this endpoint requires is missing |
         | `FORBIDDEN` | no object Read on `Item__c` on a read that resolves a structure, or on `Item__c` or `Assembly__c` on a read that lists lines or a delta batch with operations; refused before anything is shown (see [Lines a reader cannot see](#section/Lines-a-reader-cannot-see)) |
-        | `HIDDEN_CONTENT` | a delta `revert` of a row whose stored values hold a value or a cleared override in a line field the caller cannot read, quantity and find number included (not a value only its eBOM line holds, nor a formula); or an `exclude` of such a row by a caller without the eBOM's BOM-edit right for the line: Create, Edit and Delete on `Assembly__c` and edit access to the item revision the line's parent renders (for a line the branch added, every revision its parent item renders). Per operation, and each operation's last check, so every other refusal is the same for every caller. Under `atomic: true` the batch answers 403 with every failure in `failures[]` when the first failure is this one; under `atomic: false` it is that operation's `errorCode` in a `200`. See the [delta endpoint](#operation/applyDeltaBatch) |
-        | `HIDDEN_CONTENT` | a pull commit with an entry on a line hidden from the caller, a change it applies to quantity or find number the caller cannot read, or a `remove`, `release` or `use-source-line` decision on a row whose stored values hold a value or a cleared override in a line field the caller cannot read; refused before anything is written. A preview's `canCommit` reports the first two in advance. See the [commit](#operation/commitSiteBomPull) |
+        | `HIDDEN_CONTENT` | a pull commit with an entry on a line hidden from the caller, refused before anything is written; no other request answers it. A preview's `canCommit` says so in advance. See the [commit](#operation/commitSiteBomPull) |
 
         A field-level denial on a read is also answered 403: every read on this path uses a fixed
         set of fields, so when a query fails, missing field access is far and away the likeliest
@@ -5396,22 +5367,8 @@ components:
               value:
                 code: FORBIDDEN
                 message: 'You do not have permission to perform this action. (You do not have edit access to this configuration, so it cannot be changed.)'
-            hiddenContentRevert:
-              summary: An atomic delta batch whose revert addresses a row storing a value the caller cannot read
-              value:
-                code: HIDDEN_CONTENT
-                message: 'This change touches content you cannot see, so someone who can see all of it must make it. (1 of 1 operations failed validation)'
-                failures:
-                  - index: 0
-                    clientRef: undo-motor
-                    op: revert
-                    success: false
-                    errorCode: HIDDEN_CONTENT
-                    message: 'This change touches content you cannot see, so someone who can see all of it must make it.'
-                    ciId: null
-                    claimed: null
             hiddenContentPull:
-              summary: A pull commit that would change content the caller cannot see
+              summary: A pull commit with an entry on a line hidden from the caller
               value:
                 code: HIDDEN_CONTENT
                 message: 'This change touches content you cannot see, so someone who can see all of it must make it.'
