@@ -4511,7 +4511,7 @@ components:
 
     DiffEntry:
       type: object
-      required: [entryId, kind, decision, availableActions, target]
+      required: [entryId, kind, decision, availableActions, hasHiddenDifferences, target]
       properties:
         entryId:
           type: string
@@ -4583,6 +4583,17 @@ components:
             Present on `claim-*` kinds; null elsewhere. Distinguishes a claim created by
             **claiming** an upstream edge from one created by **replacing** it. Both dispose
             identically; this exists so the UI can explain what is being orphaned.
+        hasHiddenDifferences:
+          type: boolean
+          default: false
+          description: |
+            True when `current` and `candidate` differ in a quantity or find number the caller may
+            not read, which both carry as `null`. It names no field and carries no value. Always
+            present, and `false` on an entry with one side only, where the whole line comes or goes.
+            Informational only: it depends on the caller, so it is not covered by
+            `diffFingerprint`, and it changes no `kind`, `decision` or `availableActions` and
+            refuses no commit.
+          examples: [false]
         message:
           type: string
           description: Human-readable, already-localized summary. Never parse it — switch on `kind`.
@@ -6997,6 +7008,7 @@ components:
             availableActions: [convert-to-native, remove]
             retargeted: null
             revisionAdvances: null
+            hasHiddenDifferences: false
             claimKind: claim
             message: 'The newer revision removes a member you changed. Choose whether to keep it as your own content or remove it.'
             target:
@@ -7030,6 +7042,7 @@ components:
             availableActions: []
             retargeted: null
             revisionAdvances: null
+            hasHiddenDifferences: false
             claimKind: null
             message: 'The source assembly moves to a newer released revision.'
             target:
@@ -7049,6 +7062,7 @@ components:
             availableActions: []
             retargeted: null
             revisionAdvances: null
+            hasHiddenDifferences: false
             claimKind: null
             message: 'This member resolves differently at the newer source timepoint. Nothing to decide: a revision is an outcome of the timepoint, not a value you can set.'
             target:
@@ -7096,6 +7110,7 @@ components:
             availableActions: [accept-fields]
             retargeted: false
             revisionAdvances: false
+            hasHiddenDifferences: false
             claimKind: claim
             message: "Your change to this member is kept, and the newer revision's version of it is suppressed."
             target:
@@ -7143,6 +7158,7 @@ components:
             availableActions: []
             retargeted: null
             revisionAdvances: null
+            hasHiddenDifferences: false
             claimKind: null
             message: 'The newer revision adds this member. It comes in automatically.'
             target:
@@ -7176,6 +7192,7 @@ components:
             availableActions: []
             retargeted: null
             revisionAdvances: null
+            hasHiddenDifferences: false
             claimKind: null
             message: 'The newer revision now supplies exactly what you added locally, so your local addition is retired automatically.'
             target:
@@ -7281,6 +7298,7 @@ components:
             availableActions: []
             retargeted: null
             revisionAdvances: null
+            hasHiddenDifferences: false
             claimKind: null
             message: 'The source assembly moves to a newer released revision.'
             target:
@@ -7299,6 +7317,7 @@ components:
             availableActions: [accept-fields]
             retargeted: true
             revisionAdvances: false
+            hasHiddenDifferences: false
             claimKind: claim
             message: "Your change to this member is kept, and the newer revision's version of it is suppressed."
             target:
@@ -7345,6 +7364,7 @@ components:
             availableActions: [release]
             retargeted: null
             revisionAdvances: true
+            hasHiddenDifferences: false
             claimKind: claim
             message: 'The newer revision now matches your change to this member, so your change no longer alters anything.'
             target:
@@ -7448,6 +7468,7 @@ components:
             availableActions: [accept-fields]
             retargeted: true
             revisionAdvances: false
+            hasHiddenDifferences: false
             claimKind: claim
             message: "Your change to this member is kept, and the newer revision's version of it is suppressed."
             target:
@@ -7494,6 +7515,7 @@ components:
             availableActions: [accept-fields]
             retargeted: null
             revisionAdvances: null
+            hasHiddenDifferences: false
             claimKind: null
             message: 'The newer revision adds a member this branch already provides itself. Your own version is kept.'
             target:
@@ -7540,6 +7562,7 @@ components:
             availableActions: [release]
             retargeted: null
             revisionAdvances: false
+            hasHiddenDifferences: false
             claimKind: claim
             message: 'The newer revision now matches your change to this member, so your change no longer alters anything.'
             target:
@@ -7675,6 +7698,7 @@ components:
             kind: claim-orphaned
             decision: required
             availableActions: [convert-to-native, remove]
+            hasHiddenDifferences: false
             claimKind: claim
             message: 'The newer revision removes a member you changed. Choose whether to keep it as your own content or remove it.'
             target:
@@ -7688,6 +7712,7 @@ components:
             kind: source-version-advance
             decision: informational
             availableActions: []
+            hasHiddenDifferences: false
             message: 'The source assembly moves to a newer released revision.'
             target:
               ciKind: source
