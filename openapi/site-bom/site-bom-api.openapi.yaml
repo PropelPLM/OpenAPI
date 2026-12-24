@@ -16,8 +16,9 @@ info:
     ### 1. A Site BOM inherits its structure. It never copies it.
 
     Creating a Site BOM writes **four records and not one row of BOM structure**. The branch stores
-    only its own *deltas*; everything else is resolved at read time by walking the eBOM's live
-    `Assembly__c` lines beneath the accepted eBOM root revision. An untouched branch holds zero
+    only its own *deltas*; everything else is resolved at read time from the **freeze** of the
+    accepted eBOM release: one immutable copy of the release's lines, made once and read by every
+    Site BOM on that release (see [Freezes](#section/Freezes)). An untouched branch holds zero
     per-edge records however many times it is read.
 
     ### 2. `T_R` — the pinned source clock
@@ -30,7 +31,8 @@ info:
 
     T_R is *stamped, then read* — never re-derived. So when engineering releases `Assy-100` rev-2,
     **nothing happens to the Site BOM**. It still resolves against rev-1's T_R until someone explicitly
-    accepts the newer revision with a [pull](#tag/Pull).
+    accepts the newer revision with a [pull](#tag/Pull). The same holds for a **correction** to the
+    released data itself: the Site BOM keeps showing the release as it was frozen.
 
     ### 3. `asOf` — the branch clock, and why there are two
 
@@ -101,7 +103,8 @@ info:
 
     Cutting a baseline records the log position and time it read the branch at, and nothing else
     about the content. It freezes nothing, because nothing below that position can change. Reading
-    it **re-resolves** the branch at that position. Three stored counts act as canaries if something
+    it **re-resolves** the branch at that position, with the source's lines read from the freeze
+    the branch had accepted at the cut. Three stored counts act as canaries if something
     the resolution depends on has moved since — `BASELINE_COUNT_DRIFT` for the row count,
     `BASELINE_PROVENANCE_DRIFT` for how many of those rows are the branch's own claims, and
     `BASELINE_PIN_DRIFT` for how many hold an explicitly chosen revision. They are reported by the
@@ -138,7 +141,7 @@ info:
     | **400** | The request could not be read, or a value is out of range. Fix the request. |
     | **403** | No permission. The body carries the label only — never the object that was denied. See [Permissions](#section/Permissions). |
     | **404** | The path, an id in the body, or a `parentRowKey` names nothing. |
-    | **409** | Well formed, and **retryable after changing state** — claim it first, restore it first, reload, re-preview. |
+    | **409** | Well formed, and **retryable after changing state** — claim it first, restore it first, reload, re-preview, or wait until a [freeze](#section/Freezes) is ready. |
     | **413** | Too large for one transaction. `BATCH_TOO_LARGE`: more than 200 operations in one delta batch — split the request. `STRUCTURE_TOO_LARGE`: the structure the request has to resolve has more than 8,000 lines, or exceeds what one transaction can process — no retry of the same request will succeed. |
     | **422** | Well formed, but **impossible against the model**. Retrying unchanged will never succeed (a cycle is still a cycle). |
     | **500** | Unmodelled server failure. Carries the error type only — never its message or the stack trace. |
@@ -265,6 +268,52 @@ info:
 
     ---
 
+    ## Freezes
+
+    A **freeze** is an immutable copy of one released eBOM revision: its whole structure, and the
+    values of its lines. It is made once for each release, the first time something needs it, and
+    every Site BOM that accepts the release reads the same one.
+
+    **What a client sees of it**
+
+    - **Base lines show the release as it was frozen.** A later correction to the released eBOM, an
+      unrelease, a cancellation or an expiry changes no Site BOM. A Site BOM takes corrected
+      content only by pulling a newer release.
+    - **Display data is current.** Item numbers, names, descriptions and revision labels are read
+      live.
+    - **Formulas.** A formula over the line's own fields shows the result it had when the release
+      was frozen. Any other formula, such as one that reads another record or today's date, is
+      calculated when it is read.
+    - **A field added later is absent.** `detail.fields` has no entry for a line field that was
+      added to the field set after the release was frozen. Absent means "not known", which is
+      different from a null value.
+    - **What is not frozen.** Lines that the branch added, and the read-only `nested` structure
+      beneath added, substituted and pinned rows, are read live. The exception is a revision that
+      the accepted release also shows: its lines are the frozen ones everywhere in the tree.
+
+    **When a freeze is made.** Creating a Site BOM, the first page of a pull preview, and the first
+    page of a comparison or redline with a released eBOM revision make the freeze if the release
+    has none. A small release is frozen within the request. A larger one is frozen by a background
+    job.
+
+    **When a freeze is not ready.** A read or write that needs a freeze which is not complete is
+    refused `409 FREEZE_NOT_READY`; it never falls back to the live eBOM. The error body then
+    carries `freeze` (see `FreezeState`), and its `state` says what to do:
+
+    | `state` | What to do |
+    |---|---|
+    | `building` | Wait for `jobId` to end, then send the same request again. When `jobId` is null, no job could be started yet: send the request again after a moment. |
+    | `failed` | `error` says why. Sending the request again answers the same. A failed build restarts only when it is asked to: send `retryFreeze=true` on the first page of a tree read, pull preview or comparison. |
+    | `missing` | The Site BOM accepted its release before freezes existed. No request builds this freeze, so the Site BOM cannot be read; create a new one. |
+
+    `422 FREEZE_UNREADABLE` means that the stored copy is damaged, or was written by a later version
+    than this one. Retrying does not help; contact your administrator.
+
+    A freeze that nothing uses can be [deleted](#operation/deleteFreeze), so that its release is
+    frozen again when it is next needed.
+
+    ---
+
     ## Paging, row identity and snapshots
 
     No read in this API returns a whole configuration in one response. Every structure read and
@@ -374,6 +423,10 @@ tags:
     description: |
       Reconciling a Site BOM branch against a newer version of the eBOM source it inherits from —
       a two-step preview/commit flow.
+  - name: Freezes
+    description: |
+      The immutable copies of released eBOM revisions that Site BOMs read. Freezes are made when
+      they are needed; the one operation here deletes a freeze that nothing uses.
   - name: Comparison
     description: |
       Answering "how do these two configurations differ?" for any pair drawn from branch, baseline,
@@ -408,11 +461,25 @@ paths:
         no release date. Cancelled and Expired are excluded because the eBOM's own as-of read would
         never resolve them either.
 
+        ## The release is frozen here
+
+        The creation also makes the release's [freeze](#section/Freezes), if it has none yet, and
+        the response carries its state as `freeze`. A small release is frozen before the response
+        is sent, and `freeze.state` is `complete`. For a larger one the state is `building`: the
+        Site BOM exists, and its tree answers `409 FREEZE_NOT_READY` until `freeze.jobId` ends. The
+        state is `failed` when an earlier build of the same freeze failed; the first page of the
+        tree with `retryFreeze=true` starts it again.
+
+        A release that cannot be frozen is refused here, and nothing is created: `422 EBOM_CYCLE`
+        when it contains a cycle, and `413 STRUCTURE_TOO_LARGE` when it is over the line cap. When
+        the release is so large that a background job has to walk it, the job finds the same
+        faults instead, and the freeze's state becomes `failed`.
+
         ## Timestamps stamped here
 
         | Field | Value | Why it matters |
         |---|---|---|
-        | **T_R** (reported as `sourceTimePoint`) | the root revision's release date | what `base` rows resolve at, forever |
+        | **T_R** (reported as `sourceTimePoint`) | the root revision's release date, as the release's freeze recorded it | what `base` rows resolve at, forever |
         | the acceptance time | the **wall clock**, now | which acceptance governs a given `asOf` |
 
         A consequence worth knowing before you write a test: because the acceptance time is the wall
@@ -456,6 +523,27 @@ paths:
                     branchId: a1Bg8000000AbCdEAK
                     sourceId: a1Cg8000000AbCeEAK
                     sourceRevisionId: a1Dg8000000AbCfEAK
+                    freeze:
+                      freezeId: a1Hg8000000AbFzEAK
+                      state: complete
+                      jobId: null
+                      error: null
+                      frozenAt: '2026-03-02T09:14:07.000Z'
+                      canDelete: null
+                stillFreezing:
+                  summary: A larger release — the Site BOM exists, and its freeze is being built
+                  value:
+                    siteBomId: a1Ag8000000AbCcEAK
+                    branchId: a1Bg8000000AbCdEAK
+                    sourceId: a1Cg8000000AbCeEAK
+                    sourceRevisionId: a1Dg8000000AbCfEAK
+                    freeze:
+                      freezeId: a1Hg8000000AbFzEAK
+                      state: building
+                      jobId: '707g8000000AbJbAAK'
+                      error: null
+                      frozenAt: null
+                      canDelete: null
         '400':
           description: |
             `INVALID_REQUEST` — the body was empty or unreadable; `siteBomName` or `branchLabel` was
@@ -490,6 +578,13 @@ paths:
           description: |
             `NOT_RELEASED` — the root revision is unreleased, Cancelled, Expired, or has no release
             date, so there is no T_R to stamp.
+
+            `FREEZE_NOT_READY` — the release's freeze is being built by another request, and its
+            lock could not be had. Nothing was created. Send the same request again when
+            `freeze.jobId` has ended.
+
+            `CONCURRENT_WRITE` — the freeze was locked for another reason, or was deleted at that
+            moment. Nothing was created. Send the same request again.
           content:
             application/json:
               schema: { $ref: '#/components/schemas/RestError' }
@@ -498,6 +593,14 @@ paths:
                   value:
                     code: NOT_RELEASED
                     message: 'A Site BOM can only be created from a released item revision. (a0Ag8000000Ab99EAC)'
+                freezeNotReady:
+                  $ref: '#/components/examples/FreezeBuilding'
+        '413': { $ref: '#/components/responses/StructureTooLarge' }
+        '422':
+          description: '`EBOM_CYCLE` — the eBOM beneath the root revision contains a cycle, so it cannot be frozen. Nothing was created. Fix the eBOM.'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/RestError' }
         '500': { $ref: '#/components/responses/InternalError' }
 
   # ==================================================================== structure reads
@@ -508,8 +611,9 @@ paths:
       operationId: getBranchTree
       summary: Read a branch's effective structure
       description: |
-        The branch's resolved content at one timepoint: the eBOM traversed at **T_R**, with the
-        branch's own deltas folded and overlaid at **`asOf`**.
+        The branch's resolved content at one timepoint: the accepted eBOM release as it was at
+        **T_R**, read from its [freeze](#section/Freezes), with the branch's own deltas folded and
+        overlaid at **`asOf`**.
 
         This is the main read. It is where the two-clock model becomes visible — every row states
         its own `provenance` and its own `governingTimestamp`, because a row that did not carry its
@@ -663,7 +767,7 @@ paths:
         | `source` | what this branch's primary source supplies — "what has this Site BOM changed?" A branch has one source in this version, which is its primary source |
         | `baseline:{baselineId}` | a baseline, at its own recorded timepoint |
         | `branch:{branchId}` | another branch, now |
-        | `ebom:{itemRevisionId}` | a released eBOM revision, at its release date |
+        | `ebom:{itemRevisionId}` | a released eBOM revision, as it was frozen |
 
         `redline.status` reads **this tree against the target**:
 
@@ -699,10 +803,11 @@ paths:
         - **`snapshot` pins both sides**, so a child page joins against the same target state.
         - The target is described once, on the response, as `compareTarget`.
 
-        ## Reads create nothing
+        ## A read writes nothing to the branch
 
-        Nothing is written on this path. An untouched branch stays at zero rows however many times
-        it is read.
+        An untouched branch stays at zero rows however many times it is read. The one thing the
+        first page may write is a freeze: the branch's own when it is not complete, or that of
+        the release or branch it is redlined against.
       parameters:
         - $ref: '#/components/parameters/BranchId'
         - $ref: '#/components/parameters/AsOf'
@@ -712,6 +817,7 @@ paths:
         - $ref: '#/components/parameters/Cursor'
         - $ref: '#/components/parameters/Snapshot'
         - $ref: '#/components/parameters/Compare'
+        - $ref: '#/components/parameters/RetryFreeze'
       responses:
         '200':
           description: One page of the resolved tree.
@@ -774,20 +880,38 @@ paths:
                     code: NOT_FOUND
                     message: 'That record does not exist, or you do not have access to it. (parentRowKey a0Bg8000000Ab77 names no row in this tree)'
         '409':
-          description: '`NOT_RELEASED` — `compare=ebom:{id}` names a revision that is not Released, or is Cancelled, Expired, or has no release date.'
+          description: |
+            `NOT_RELEASED` — `compare=ebom:{id}` names a revision that is not Released, or is
+            Cancelled, Expired, or has no release date.
+
+            `FREEZE_NOT_READY` — a freeze this read needs is being built, failed or is missing;
+            `freeze` says which (see [Freezes](#section/Freezes)). A first page that would have
+            been too large only because it also froze the release answers this too, and can be
+            repeated when the job has ended.
+
+            `STALE_REVISION` — a `snapshot` or `cursor` names a release's freeze that has since been
+            deleted. Start the read again without it.
           content:
             application/json:
               schema: { $ref: '#/components/schemas/RestError' }
+              examples:
+                freezeBuilding:
+                  $ref: '#/components/examples/FreezeBuilding'
+                freezeFailed:
+                  $ref: '#/components/examples/FreezeFailed'
         '413': { $ref: '#/components/responses/StructureTooLarge' }
         '422':
           description: |
-            `EBOM_CYCLE` — the source eBOM itself contains a cycle, so its structure cannot be
-            resolved. Fix the eBOM; retrying is pointless. With `compare`, a cycle beneath the
+            `EBOM_CYCLE` — the source eBOM itself contains a cycle, found while this read was
+            freezing it. Fix the eBOM; retrying is pointless. With `compare`, a cycle beneath the
             target's root is `CYCLE_DETECTED`, as on the comparison. A redline never answers
             `AMBIGUOUS_CORRELATION`; it degrades instead (see above).
 
             `UNSUPPORTED_CI_TYPE` — the branch's stored rows cannot be read, as on every read of
             a branch (see `StructureUnprocessable`).
+
+            `FREEZE_UNREADABLE` — a stored freeze is damaged, or in a format this version does not
+            know.
           content:
             application/json:
               schema: { $ref: '#/components/schemas/RestError' }
@@ -804,7 +928,7 @@ paths:
 
         Use it to answer "what did I change relative to upstream?" by diffing this against
         `GET /site-bom/branches/{branchId}/tree`, or read the branch with `compare=source`. Every row
-        comes back `provenance: base`.
+        comes back `provenance: base`, as the accepted release was [frozen](#section/Freezes).
 
         Paging, `rowKey`s and `snapshot` work exactly as on the
         [branch tree read](#operation/getBranchTree). There is no `compare` here. A source
@@ -837,12 +961,9 @@ paths:
           content:
             application/json:
               schema: { $ref: '#/components/schemas/RestError' }
+        '409': { $ref: '#/components/responses/FreezeNotReady' }
         '413': { $ref: '#/components/responses/StructureTooLarge' }
-        '422':
-          description: '`EBOM_CYCLE` — the source eBOM contains a cycle.'
-          content:
-            application/json:
-              schema: { $ref: '#/components/schemas/RestError' }
+        '422': { $ref: '#/components/responses/StructureUnprocessable' }
         '500': { $ref: '#/components/responses/InternalError' }
 
   # ==================================================================== whole-configuration outputs
@@ -875,7 +996,8 @@ paths:
           [Lines a reader cannot see](#section/Lines-a-reader-cannot-see)).
 
         For a Site BOM with no branch edits, the lines equal the eBOM grid's flattened view of the same
-        root revision at the same time.
+        root revision at the same time, until the released eBOM is corrected: the Site BOM keeps the
+        lines it was [frozen](#section/Freezes) with.
 
         ## A whole-configuration output
 
@@ -914,6 +1036,7 @@ paths:
               schema: { $ref: '#/components/schemas/RestError' }
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFoundPath' }
+        '409': { $ref: '#/components/responses/FreezeNotReady' }
         '413': { $ref: '#/components/responses/StructureTooLarge' }
         '422': { $ref: '#/components/responses/StructureUnprocessable' }
         '500': { $ref: '#/components/responses/InternalError' }
@@ -945,12 +1068,9 @@ paths:
               schema: { $ref: '#/components/schemas/RestError' }
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFoundPath' }
+        '409': { $ref: '#/components/responses/FreezeNotReady' }
         '413': { $ref: '#/components/responses/StructureTooLarge' }
-        '422':
-          description: '`EBOM_CYCLE` — the source eBOM contains a cycle.'
-          content:
-            application/json:
-              schema: { $ref: '#/components/schemas/RestError' }
+        '422': { $ref: '#/components/responses/StructureUnprocessable' }
         '500': { $ref: '#/components/responses/InternalError' }
 
   /site-bom/baselines/{baselineId}/flattened:
@@ -980,6 +1100,7 @@ paths:
               schema: { $ref: '#/components/schemas/RestError' }
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFoundPath' }
+        '409': { $ref: '#/components/responses/FreezeNotReady' }
         '413': { $ref: '#/components/responses/StructureTooLarge' }
         '422': { $ref: '#/components/responses/StructureUnprocessable' }
         '500': { $ref: '#/components/responses/InternalError' }
@@ -1035,6 +1156,7 @@ paths:
               schema: { $ref: '#/components/schemas/RestError' }
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFoundPath' }
+        '409': { $ref: '#/components/responses/FreezeNotReady' }
         '413': { $ref: '#/components/responses/StructureTooLarge' }
         '422': { $ref: '#/components/responses/StructureUnprocessable' }
         '500': { $ref: '#/components/responses/InternalError' }
@@ -1073,7 +1195,7 @@ paths:
                   summary: No drift
                   $ref: '#/components/examples/BaselineFindingsClean'
                 countDrift:
-                  summary: Count drift after a direct edit to an already-released eBOM
+                  summary: The baseline resolves to a different number of rows than its cut recorded
                   $ref: '#/components/examples/BaselineFindingsDrift'
                 pinDrift:
                   summary: BASELINE_PIN_DRIFT
@@ -1085,6 +1207,7 @@ paths:
               schema: { $ref: '#/components/schemas/RestError' }
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFoundPath' }
+        '409': { $ref: '#/components/responses/FreezeNotReady' }
         '413': { $ref: '#/components/responses/StructureTooLarge' }
         '422': { $ref: '#/components/responses/StructureUnprocessable' }
         '500': { $ref: '#/components/responses/InternalError' }
@@ -1623,6 +1746,7 @@ paths:
             | `STALE_REVISION` | an `update` whose `expect*` values no longer match the line (per operation); a batch sent with a past `asOf` whose line another save changed since; or a batch sent without `asOf` while another save committed to the branch (whole batch, no `failures[]`) | reload and send again; the server does not retry |
             | `NOT_EDITABLE` | the target is inside the subtree of a locally added or substituted assembly, or of a row holding a revision other than its source line's | only source-supplied content is editable |
             | `CONCURRENT_WRITE` | another transaction held this branch's write lock for the whole wait (about 10 seconds); the server does not retry | send the same request again |
+            | `FREEZE_NOT_READY` | the branch's accepted release has no complete [freeze](#section/Freezes) (whole batch, no `failures[]`; the body carries `freeze`) | read the first page of the branch tree, which builds it, and send the batch again |
           content:
             application/json:
               schema: { $ref: '#/components/schemas/RestError' }
@@ -1658,6 +1782,7 @@ paths:
             | `PARENT_NOT_IN_BRANCH` | `add` targeted a parent that is not part of this configuration, or one that only lines the caller cannot see supply |
             | `EBOM_CYCLE` | the source eBOM already contains a cycle |
             | `UNSUPPORTED_CI_TYPE` | the branch's stored rows cannot be read (see `StructureUnprocessable`) |
+            | `FREEZE_UNREADABLE` | the accepted release's freeze cannot be read (see `StructureUnprocessable`) |
             | `REVISION_CHOICE_REQUIRED` | a `claim` or `convert-to-native` sent neither `childItemRevisionId` nor `trackChildRevision: true`, or sent both; an `update` sent both; an `update` with `autoClaim` that claims a `base` edge sent neither |
             | `REVISION_ITEM_MISMATCH` | a `childItemRevisionId` is not a revision of the operation's child item — or names no revision you can see |
 
@@ -1808,10 +1933,14 @@ paths:
                     message: 'A timepoint cannot be in the future. Use now or an earlier moment. (2027-01-01T00:00:00Z)'
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFoundPath' }
+        '409': { $ref: '#/components/responses/FreezeNotReady' }
         '413': { $ref: '#/components/responses/StructureTooLarge' }
         '422':
           description: |
             `EBOM_CYCLE` — the source eBOM contains a cycle, so nothing can be resolved to cut.
+
+            `FREEZE_UNREADABLE` — the accepted release's freeze cannot be read (see
+            `StructureUnprocessable`).
 
             `UNSUPPORTED_CI_TYPE` — the branch's stored rows cannot be read (see
             `StructureUnprocessable`).
@@ -1831,7 +1960,9 @@ paths:
       summary: Read the rows a baseline captured
       description: |
         Re-resolves the branch at the baseline's stored log position and `resolutionTimePoint`, and
-        returns the rows.
+        returns the rows. The source's lines come from the [freeze](#section/Freezes) of the release
+        the branch had accepted at the cut, so a later pull of the branch, or a later correction of
+        the released eBOM, does not change them.
 
         ## `asOf` is refused, not ignored
 
@@ -1874,14 +2005,15 @@ paths:
 
         | warningCode | What moved |
         |---|---|
-        | `BASELINE_COUNT_DRIFT` | the baseline re-derived a **different number of rows** than its cut recorded — a corrected release date, an edit to an already-released BOM |
+        | `BASELINE_COUNT_DRIFT` | the baseline re-derived a **different number of rows** than its cut recorded |
         | `BASELINE_PROVENANCE_DRIFT` | the same rows came back with a **different number of them `claiming`** — a claim severed or added since the cut. The row count cannot see this, because severing one moves no row |
         | `BASELINE_PIN_DRIFT` | the same rows came back with a **different number of them holding a chosen revision** (`hasChosenRevision`) — a revision decision moved where neither the row count nor the claim count did |
 
         All three **warn rather than throw**: the rows returned are still the honest answer for the
         stored timepoint. The same canaries are raised on a comparison's baseline side.
 
-        None is complete, and the response does not pretend otherwise. An edit that changes only
+        An edit to the released eBOM no longer moves the source's lines, because they are read as
+        they were frozen. None of the three is complete, and the response does not pretend otherwise. An edit that changes only
         a line's own fields, such as its quantity, moves no count.
       parameters:
         - $ref: '#/components/parameters/BaselineId'
@@ -1891,6 +2023,7 @@ paths:
         - $ref: '#/components/parameters/Cursor'
         - $ref: '#/components/parameters/Snapshot'
         - $ref: '#/components/parameters/Compare'
+        - $ref: '#/components/parameters/RetryFreeze'
       responses:
         '200':
           description: One page of the re-resolved rows. Empty `rows` for a baseline that resolved to nothing is a `200`, not an error.
@@ -1923,16 +2056,27 @@ paths:
             application/json:
               schema: { $ref: '#/components/schemas/RestError' }
         '409':
-          description: '`NOT_RELEASED` — `compare=ebom:{id}` names a revision that is not Released.'
+          description: |
+            `NOT_RELEASED` — `compare=ebom:{id}` names a revision that is not Released.
+
+            `FREEZE_NOT_READY` — the freeze this baseline reads, or that of the `compare` target, is
+            not complete (see [Freezes](#section/Freezes)). This read builds only the freeze of the
+            target, so `retryFreeze` has no effect on the baseline's own.
+
+            `STALE_REVISION` — a `snapshot` or `cursor` names a release's freeze that has since been
+            deleted. Start the read again without it.
           content:
             application/json:
               schema: { $ref: '#/components/schemas/RestError' }
+              examples:
+                freezeBuilding:
+                  $ref: '#/components/examples/FreezeBuilding'
         '413': { $ref: '#/components/responses/StructureTooLarge' }
         '422':
           description: |
             `CYCLE_DETECTED` — a cycle beneath the `compare` target's root.
 
-            `EBOM_CYCLE` and `UNSUPPORTED_CI_TYPE` — the baseline's
+            `EBOM_CYCLE`, `UNSUPPORTED_CI_TYPE` and `FREEZE_UNREADABLE` — the baseline's
             structure cannot be resolved, as on every read of a branch (see
             `StructureUnprocessable`).
           content:
@@ -1948,12 +2092,14 @@ paths:
       operationId: previewSiteBomPull
       summary: Preview the effect of accepting a newer eBOM revision
       description: |
-        Diffs the eBOM resolved at the source's current T_R against the eBOM resolved at the
-        candidate root revision's release date, and returns every difference as an individually
-        addressable entry.
+        Diffs the branch, over the release it has accepted, against the candidate release, and returns
+        every difference as an individually addressable entry. Both releases are read from their
+        [freezes](#section/Freezes), so a correction made to the released eBOM before the candidate
+        was frozen shows here as an ordinary difference.
 
-        **This call is pure.** It creates and modifies nothing — no branch edit, no row revision, no
-        source revision. Calling it twice with the same inputs against an unchanged
+        **This call changes nothing on the Site BOM** — no branch edit, no row revision, no source
+        revision. The one thing its first page may write is a freeze: the candidate's, if the
+        release has none yet. Calling it twice with the same inputs against an unchanged
         org returns identical entries, including identical `entryId` values and an identical
         `diffFingerprint`. Only the read clock moves: `generatedAt`, and the `governingTimestamp` of
         every state that answers to `asOf`.
@@ -2011,7 +2157,8 @@ paths:
         ## The two sides are deliberately asymmetric
 
         - **current** — the branch resolved at the accepted T_R, *with* its own deltas overlaid.
-        - **candidate** — the **raw** upstream walk at the candidate T_R, with **no overlay at all**.
+        - **candidate** — the **raw** upstream structure of the candidate release, with **no overlay
+          at all**.
 
         Overlaying the branch onto the candidate side would match nothing (the deltas are keyed on
         line ids that do not exist under the new root) and would append every delta as an unmatched
@@ -2154,8 +2301,22 @@ paths:
 
         `previewId` names this preview. Send it on the commit. Today it is checked like
         `diffFingerprint`; a later version may hold a large diff server-side under it. Preview
-        ids begin `pv2.`; a commit carrying one in an older format answers `409 STALE_REVISION`,
-        and the client previews again.
+        ids begin `pv3.`; a commit carrying one in an older format (`pv2.` or earlier) answers
+        `409 STALE_REVISION`, and the client previews again.
+
+        ## The candidate's freeze
+
+        The first page carries `freeze`, the state of the candidate's freeze, or null when there is
+        nothing to pull. `freeze.frozenAt` says when the candidate's content was copied. If
+        engineering corrected the release after that, the preview does not show the correction. When
+        `freeze.canDelete` is `true`, the caller may [delete the freeze](#operation/deleteFreeze) and
+        preview again, which freezes the release as it is now. While the freeze is being built, the
+        preview answers `409 FREEZE_NOT_READY`.
+
+        A freeze also keeps the release date it was made at. When a release date was corrected to a
+        later one, the candidate can be refused `409 CANDIDATE_NOT_NEWER` only because of the date in
+        its freeze. That error then carries `freeze`, and deleting that freeze lets the next preview
+        use the corrected date. Without `freeze`, the candidate itself is not newer.
 
         ## Size
 
@@ -2232,6 +2393,7 @@ paths:
           schema: { $ref: '#/components/schemas/Decision' }
         - $ref: '#/components/parameters/ListLimit'
         - $ref: '#/components/parameters/Cursor'
+        - $ref: '#/components/parameters/RetryFreeze'
       responses:
         '200':
           description: |
@@ -2467,7 +2629,7 @@ paths:
                 value:
                   candidateRootRevisionId: a0Ag8000000Ab02EAC
                   diffFingerprint: 'sha256:9f2c41ab7e08d3b6'
-                  previewId: 'pv2.Xk3q9fA2c41ab7e0'
+                  previewId: 'pv3.Xk3q9fA2c41ab7e0'
                   decisions:
                     - entryId: f4880c6b3e1a9d75
                       action: convert-to-native
@@ -2609,7 +2771,8 @@ paths:
         eBOM revision — so one endpoint answers eBOM-against-Site BOM, Site BOM-against-Site BOM and
         Site BOM-against-its-own-baseline rather than three.
 
-        **This call is pure.** Nothing is written. Two calls with the same inputs against an
+        **This call changes nothing on either side.** The one thing its first page may write is a
+        freeze: that of the `ebom` release, or of a branch or source whose freeze is not complete. Two calls with the same inputs against an
         unchanged org return identical entries, `entryId` values included. Only the read clock moves:
         `generatedAt`, each side's `asOf` when the caller sent none, and the `governingTimestamp` of
         every state that answers to `asOf`.
@@ -2621,7 +2784,7 @@ paths:
         | `branch` | `Branch__c` | the branch's own effective structure, deltas overlaid | `rightAsOf`, defaulting to now |
         | `baseline` | `Baseline__c` | the branch re-resolved at the boundary the cut recorded | the baseline's own `resolutionTimePoint`; `rightAsOf` is **refused** |
         | `source` | `Branch_Source__c` | what that source *supplies*, with no branch deltas folded in | the acceptance in effect at `rightAsOf` |
-        | `ebom` | `Item_Revision__c` | a raw eBOM walk beneath that revision, no branch in the picture | `rightAsOf`, defaulting to **that revision's release date** |
+        | `ebom` | `Item_Revision__c` | that release as it was [frozen](#section/Freezes), no branch in the picture | the time the release was frozen at, normally its release date; `rightAsOf` is **refused** |
 
         `rightKind` is matched **case-insensitively** — `rightKind=Branch` is a 200. The values
         are published lower-case and that is the spelling to send.
@@ -2762,6 +2925,7 @@ paths:
         - $ref: '#/components/parameters/IncludeUnchanged'
         - $ref: '#/components/parameters/ListLimit'
         - $ref: '#/components/parameters/Cursor'
+        - $ref: '#/components/parameters/RetryFreeze'
       responses:
         '200':
           description: 'The comparison. An identical pair is a `200` with `identical: true`, not an empty response and not an error.'
@@ -2786,8 +2950,9 @@ paths:
             `INVALID_REQUEST` — `rightKind` is missing or is not one of the four values;
             `rightId` was not supplied; `limit` is not a positive integer up to 2000 (`limit=0` is
             refused, **not** silently defaulted); `cursor` was not issued by this endpoint; or
-            `rightAsOf` was supplied for a baseline right side, which resolves at its own recorded
-            timepoint and could not honour a different one.
+            `rightAsOf` was supplied for a baseline or `ebom` right side. A baseline resolves at its
+            own recorded timepoint and a release is compared as it was frozen, so neither could
+            honour a different one.
 
             `ASOF_INVALID` / `ASOF_IN_FUTURE` — either clock could not be parsed, or names a moment
             that has not happened.
@@ -2849,7 +3014,7 @@ paths:
         temporal question and been given a temporal answer. Sending `asOf` is a
         `400 INVALID_REQUEST` — the same reading
         [`getBaselineTree`](#operation/getBaselineTree) takes. `rightAsOf` is still accepted,
-        unless the *right* side is a baseline too.
+        unless the *right* side is a baseline too, or a released eBOM revision.
 
         There is deliberately **no** `sources/{id}/comparison` and no eBOM-rooted left side. Both
         can still be compared — as the right-hand side of a branch or baseline — and eBOM against
@@ -2868,6 +3033,7 @@ paths:
         - $ref: '#/components/parameters/IncludeUnchanged'
         - $ref: '#/components/parameters/ListLimit'
         - $ref: '#/components/parameters/Cursor'
+        - $ref: '#/components/parameters/RetryFreeze'
       responses:
         '200':
           description: One page of the comparison, in the shape `compareBranch` returns — `left.kind` is `baseline`.
@@ -2895,6 +3061,68 @@ paths:
         '409': { $ref: '#/components/responses/ComparisonConflict' }
         '413': { $ref: '#/components/responses/StructureTooLarge' }
         '422': { $ref: '#/components/responses/ComparisonUnprocessable' }
+        '500': { $ref: '#/components/responses/InternalError' }
+
+  # ==================================================================== freezes
+
+  /site-bom/freezes/{freezeId}:
+    delete:
+      tags: [Freezes]
+      operationId: deleteFreeze
+      summary: Delete a freeze that nothing uses
+      description: |
+        Deletes the [freeze](#section/Freezes) of an eBOM release that no Site BOM has accepted, so
+        that the release is frozen again when it is next needed.
+
+        Use it when engineering corrected a release after a pull preview or a comparison had already
+        frozen it: the freeze keeps the old content, and the old release date if that was what they
+        corrected. The first page of a pull preview says in `freeze.canDelete` whether the caller may
+        delete the candidate's freeze, and gives its id in `freeze.freezeId`.
+
+        A preview or comparison that is still open on the deleted freeze answers
+        `409 STALE_REVISION` on its next page or its commit.
+
+        No other method is served on this path. A freeze is read only through the Site BOM, preview
+        or comparison that uses it.
+
+        ## When a freeze can be deleted
+
+        All of these must hold; otherwise the answer is `409 FREEZE_IN_USE`:
+
+        - No acceptance names it, past ones included. The history of a Site BOM and its baselines
+          still read it.
+        - No job is building it. A freeze whose build failed can be deleted.
+        - It is not a complete freeze that replaced an older one of the same release.
+
+        ## Access
+
+        Requires both configuration management custom permissions (see
+        [Permissions](#section/Permissions)), and that the caller can see the item revision that was
+        frozen.
+      parameters:
+        - $ref: '#/components/parameters/FreezeId'
+      responses:
+        '204':
+          description: The freeze is deleted. No body.
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404':
+          description: '`NOT_FOUND` — the path id names no freeze, or the caller cannot see the revision it is of. The two are not distinguished.'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/RestError' }
+        '409':
+          description: |
+            `FREEZE_IN_USE` — the freeze cannot be deleted (see above).
+
+            `CONCURRENT_WRITE` — another transaction holds the freeze. Send the same request again.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/RestError' }
+              examples:
+                inUse:
+                  value:
+                    code: FREEZE_IN_USE
+                    message: 'This freeze cannot be deleted while something uses it, while it is being built, or while it replaces an older one.'
         '500': { $ref: '#/components/responses/InternalError' }
 
 # ======================================================================== components
@@ -2941,6 +3169,30 @@ components:
       required: true
       description: Id of the `Baseline__c`, returned from the cut.
       schema: { $ref: '#/components/schemas/SalesforceId' }
+
+    FreezeId:
+      name: freezeId
+      in: path
+      required: true
+      description: Id of the freeze, from `FreezeState.freezeId`.
+      schema: { $ref: '#/components/schemas/SalesforceId' }
+
+    RetryFreeze:
+      name: retryFreeze
+      in: query
+      required: false
+      description: |
+        `true` (any case) starts the build of a [freeze](#section/Freezes) again after it failed. Any
+        other value is ignored. It has an effect only on a first page, and only when a freeze that
+        the request may build has the state `failed`. On a baseline's tree and in a comparison with a
+        baseline, it does not reach the freeze the baseline itself reads.
+
+        Without it, a request that needs a failed freeze answers the same `409 FREEZE_NOT_READY`
+        every time, so that a client which repeats a request neither hides the error nor builds for
+        ever.
+      schema:
+        type: boolean
+        default: false
 
     AsOf:
       name: asOf
@@ -3076,7 +3328,7 @@ components:
           has one source in this version, which is its primary source.
         - `baseline:{baselineId}` — a baseline, at its own recorded timepoint.
         - `branch:{branchId}` — another branch, now.
-        - `ebom:{itemRevisionId}` — a released eBOM revision, at its release date.
+        - `ebom:{itemRevisionId}` — a released eBOM revision, as it was frozen.
 
         On a live read the target resolves at the tree's own clock, so both describe one instant;
         on a read at its own `asOf` it resolves now. A later page that sends the `snapshot` keeps
@@ -3106,7 +3358,7 @@ components:
         - `baseline` — a `Baseline__c`, replayed at the boundary its cut recorded.
         - `source` — a `Branch_Source__c`: what that source *supplies*, with no branch deltas
           folded in. This is the "what have I changed relative to upstream?" comparison.
-        - `ebom` — a released `Item_Revision__c`, walked raw, with no branch in the picture.
+        - `ebom` — a released `Item_Revision__c`, as it was frozen, with no branch in the picture.
 
         **Matched case-insensitively**, so `Branch` and `BRANCH` are both accepted. Send the
         lower-case spelling: that is the published value, and it is what comes back in
@@ -3137,12 +3389,11 @@ components:
         one. A branch read at now against a baseline cut in March is two configurations at two
         instants, and both are published on the response.
 
-        Defaults differ by side type — now for `branch` and `source`, and for `ebom` **that
-        revision's own release date**, since a raw eBOM walk has no acceptance to pin it and "the
-        eBOM of revision X" honestly means the eBOM as it stood when X was released.
+        Taken for a `branch` or `source` right side, where it defaults to now.
 
-        **Refused for a `baseline` right side** (`400 INVALID_REQUEST`), which resolves at the
-        timepoint its cut recorded. Parsing and the future-value rule are `asOf`'s, unchanged.
+        **Refused for a `baseline` or `ebom` right side** (`400 INVALID_REQUEST`). A baseline resolves
+        at the timepoint its cut recorded, and a released eBOM revision is compared as it was
+        [frozen](#section/Freezes). Parsing and the future-value rule are `asOf`'s, unchanged.
       schema:
         type: string
         format: date-time
@@ -3261,7 +3512,7 @@ components:
 
     SiteBomCreateResult:
       type: object
-      required: [siteBomId, branchId, sourceId, sourceRevisionId]
+      required: [siteBomId, branchId, sourceId, sourceRevisionId, freeze]
       properties:
         siteBomId:
           allOf: [{ $ref: '#/components/schemas/SalesforceId' }]
@@ -3277,6 +3528,51 @@ components:
         sourceRevisionId:
           allOf: [{ $ref: '#/components/schemas/SalesforceId' }]
           description: The first acceptance (`Branch_Source_Rev__c`), which carries T_R.
+        freeze:
+          allOf: [{ $ref: '#/components/schemas/FreezeState' }]
+          description: |
+            The state of the release's freeze. While it is not `complete`, the Site BOM exists and
+            its tree answers `409 FREEZE_NOT_READY`.
+
+    # -------------------------------------------------- freezes
+
+    FreezeState:
+      type: object
+      description: |
+        What a response says about a [freeze](#section/Freezes): whether it can be read yet, the job
+        to wait for, and why it could not be built. It says nothing about what the freeze holds.
+      required: [freezeId, state, jobId, error, frozenAt, canDelete]
+      properties:
+        freezeId:
+          oneOf: [{ $ref: '#/components/schemas/SalesforceId' }, { type: 'null' }]
+          description: The freeze. Null when `state` is `missing`.
+        state:
+          type: string
+          enum: [building, complete, failed, missing]
+          description: |
+            `building` — not readable yet. `complete` — readable, and it never changes again.
+            `failed` — the build ended with an error, and restarts only when a request asks for it.
+            `missing` — the acceptance names no freeze, because it was made before freezes existed.
+        jobId:
+          oneOf: [{ type: string }, { type: 'null' }]
+          description: |
+            While `state` is `building`, the background job to wait for before asking again. It may
+            be building another freeze. Null in every other state, and while no job could be
+            started yet; asking again then starts one.
+          examples: ['707g8000000AbJbAAK']
+        error:
+          oneOf: [{ type: string }, { type: 'null' }]
+          description: When `state` is `failed`, why, in words for any reader. Translated — never parse it.
+        frozenAt:
+          oneOf: [{ type: string, format: date-time }, { type: 'null' }]
+          description: When the content was read and found unchanged. Null until the freeze is complete.
+        canDelete:
+          oneOf: [{ type: boolean }, { type: 'null' }]
+          description: |
+            Whether the caller may [delete](#operation/deleteFreeze) this freeze now. Filled only
+            for the candidate's freeze, on the first page of a pull preview and in the
+            `409 CANDIDATE_NOT_NEWER` or `409 FREEZE_NOT_READY` that refuses one. Null everywhere
+            else.
 
     # -------------------------------------------------- trees
 
@@ -4343,7 +4639,7 @@ components:
 
     PullPreview:
       type: object
-      required: [status, jobId, sourceId, branchId, sourceType, currentSourceVersion, hasChanges, summary, entries, warnings, hasHiddenLines, canCommit, cannotCommitCode, page, previewId, diffFingerprint, generatedAt]
+      required: [status, jobId, sourceId, branchId, sourceType, currentSourceVersion, hasChanges, summary, entries, warnings, hasHiddenLines, canCommit, cannotCommitCode, page, freeze, previewId, diffFingerprint, generatedAt]
       properties:
         status:
           allOf: [{ $ref: '#/components/schemas/OutputStatus' }]
@@ -4424,15 +4720,20 @@ components:
             never makes a preview fail validation in an older client.
           examples: [null, HIDDEN_CONTENT]
         page: { $ref: '#/components/schemas/PageInfo' }
+        freeze:
+          oneOf: [{ $ref: '#/components/schemas/FreezeState' }, { type: 'null' }]
+          description: |
+            On the first page, the state of the candidate's freeze, with `canDelete` filled in. Null
+            on a later page, and when there is no newer release to preview.
         previewId:
           type: string
           description: |
-            Opaque name of this preview — the candidate, the branch state it was taken against, and
-            the diff. The same on every page, because the pages resolve the state the first page
-            pinned. Begins `pv2.`. If the branch changes before the commit, the commit re-resolves
+            Opaque name of this preview — the candidate and its freeze, the branch state it was taken
+            against, and the diff. The same on every page, because the pages resolve the state the first page
+            pinned. Begins `pv3.`. If the branch changes before the commit, the commit re-resolves
             a different diff and answers `409 STALE_REVISION`, as it does for a `previewId` in an
             older format. Send it on the commit. Never parse it.
-          examples: ['pv2.Xk3q9fA2c41ab7e0']
+          examples: ['pv3.Xk3q9fA2c41ab7e0']
         diffFingerprint:
           type: string
           description: |
@@ -4807,7 +5108,7 @@ components:
             version, and checked like `diffFingerprint` when sent: a preview that no longer
             describes the diff fails the commit with `STALE_REVISION`. Send it now; a later version
             that keeps large diffs server-side will look them up by it.
-          examples: ['pv2.Xk3q9fA2c41ab7e0']
+          examples: ['pv3.Xk3q9fA2c41ab7e0']
         decisions:
           type: array
           description: |
@@ -5148,8 +5449,8 @@ components:
           format: date-time
           description: |
             The read clock this side was resolved at — the caller's `asOf` / `rightAsOf`, the
-            server clock when none was supplied, an eBOM revision's release date, or a baseline's
-            own `resolutionTimePoint`. A baseline echoes the timepoint its **cut** recorded,
+            server clock when none was supplied, the time an eBOM revision was frozen at (normally
+            its release date), or a baseline's own `resolutionTimePoint`. A baseline echoes the timepoint its **cut** recorded,
             which makes it obvious the caller could not have chosen it.
         sourceTimePoint:
           oneOf: [{ type: string, format: date-time }, { type: 'null' }]
@@ -5159,9 +5460,14 @@ components:
             its own rows.
 
             An `ebom` side publishes the same value in both, honestly rather than leaving this null:
-            a raw walk has no acceptance pinning it and no branch content floating above it, so its
-            traversal clock **is** its T_R. Null only where a source has accepted nothing. On a
+            a release has no branch content floating above it, so the time it was frozen at **is**
+            its T_R. Null only where a source has accepted nothing. On a
             branch or baseline side it is the primary source's T_R, as for `rootRevisionId`.
+        freeze:
+          oneOf: [{ $ref: '#/components/schemas/FreezeState' }, { type: 'null' }]
+          description: |
+            On the first page of a comparison or redline, the state of the freeze an `ebom` side was
+            read from. Null on a later page, and on every other kind of side.
 
     CompareEntry:
       type: object
@@ -5322,7 +5628,7 @@ components:
              AMBIGUOUS_CORRELATION, REVISION_ITEM_MISMATCH, REVISION_CHOICE_REQUIRED,
              BATCH_TOO_LARGE, STRUCTURE_TOO_LARGE, ASOF_IN_FUTURE, ASOF_INVALID, NOT_EDITABLE,
              INVALID_REQUEST, NOT_FOUND, FORBIDDEN, HIDDEN_CONTENT, FEATURE_NOT_ENABLED,
-             INTERNAL_ERROR]
+             FREEZE_NOT_READY, FREEZE_IN_USE, FREEZE_UNREADABLE, INTERNAL_ERROR]
           examples: ['NOT_RELEASED']
         message:
           type: string
@@ -5337,6 +5643,12 @@ components:
             per-operation failure list, so a caller does not have to find their faults one round trip
             at a time.
           items: { $ref: '#/components/schemas/DeltaResult' }
+        freeze:
+          allOf: [{ $ref: '#/components/schemas/FreezeState' }]
+          description: |
+            Present on `FREEZE_NOT_READY`: the state of the freeze the request needs. Present as well
+            on a pull preview's `CANDIDATE_NOT_NEWER` when the candidate is refused only because of
+            the release date its freeze recorded. Absent on every other error.
 
   # ---------------------------------------------------------------- shared responses
 
@@ -5349,7 +5661,7 @@ components:
         | code | Cause |
         |---|---|
         | `FEATURE_NOT_ENABLED` | configuration management is not enabled for the org; every `/site-bom` path answers this |
-        | `FORBIDDEN` | the caller lacks `Propel_Configuration_Management` (every path), or lacks `Propel_Configuration_Management_Edit` on a write (Site BOM create, delta batch, pull preview, pull commit, baseline cut), refused before the body is read |
+        | `FORBIDDEN` | the caller lacks `Propel_Configuration_Management` (every path), or lacks `Propel_Configuration_Management_Edit` on a write (Site BOM create, delta batch, pull preview, pull commit, baseline cut, freeze delete), refused before the body is read |
         | `FORBIDDEN` | a write to a branch the caller can see but not edit |
         | `FORBIDDEN` | a line value written to an `Assembly__c` field the caller has no field-level Edit on (per operation in a delta batch; the whole commit when a pull's decision writes the value) |
         | `FORBIDDEN` | an object or field read grant this endpoint requires is missing |
@@ -5438,6 +5750,22 @@ components:
                 code: STRUCTURE_TOO_LARGE
                 message: 'This configuration is too large to process in one request. Contact your administrator. (This configuration has 8,214 lines, and a configuration can hold at most 8,000.)'
 
+    FreezeNotReady:
+      description: |
+        `FREEZE_NOT_READY` (409). The [freeze](#section/Freezes) this request needs is being built,
+        failed or is missing; `freeze` says which. This request never starts a build. While the state
+        is `building`, wait for `freeze.jobId` and send the request again; when `jobId` is null, read
+        the first page of the branch tree, which starts the build. While it is `failed`, read that
+        page with `retryFreeze=true`.
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/RestError' }
+          examples:
+            building:
+              $ref: '#/components/examples/FreezeBuilding'
+            failed:
+              $ref: '#/components/examples/FreezeFailed'
+
     StructureUnprocessable:
       description: |
         422 — well formed, but the structure cannot be resolved. Retrying the identical request
@@ -5448,6 +5776,7 @@ components:
         |---|---|---|
         | `EBOM_CYCLE` | the source eBOM itself contains a cycle | fix the eBOM |
         | `UNSUPPORTED_CI_TYPE` | a stored branch row names a configuration item type this version has no handler for | contact Propel Support |
+        | `FREEZE_UNREADABLE` | a stored [freeze](#section/Freezes) is damaged, or in a format this version does not know | contact your administrator |
 
         The API never writes rows that raise `UNSUPPORTED_CI_TYPE`; it means the branch's stored
         data was changed outside it.
@@ -5467,7 +5796,9 @@ components:
         | code | Cause |
         |---|---|
         | `NOT_RELEASED` | the candidate is not Released, or is Cancelled, Expired, or missing a release date |
-        | `CANDIDATE_NOT_NEWER` | the candidate resolves at or before the source's current T_R |
+        | `CANDIDATE_NOT_NEWER` | the candidate resolves at or before the source's current T_R. On the first page the body carries `freeze` when only the release date recorded in the candidate's freeze is not newer; deleting that freeze lets the next preview succeed |
+        | `FREEZE_NOT_READY` | the freeze of the candidate or of the accepted release is being built, failed or is missing; `freeze` says which (see [Freezes](#section/Freezes)) |
+        | `STALE_REVISION` | a `cursor` names a candidate's freeze that has since been deleted; preview again |
       content:
         application/json:
           schema: { $ref: '#/components/schemas/RestError' }
@@ -5476,6 +5807,8 @@ components:
               value:
                 code: CANDIDATE_NOT_NEWER
                 message: 'That revision is not newer than what this branch already resolves against. Choose a later release, or none is available yet. (a0Ag8000000Ab01EAC)'
+            freezeBuilding:
+              $ref: '#/components/examples/FreezeBuilding'
 
     PullConflictCommit:
       description: |
@@ -5486,6 +5819,7 @@ components:
         | `STALE_REVISION` | `diffFingerprint` or `previewId` mismatch (a `previewId` in an older format included), or an `entryId` that no longer names an entry in the freshly re-resolved diff | re-run `pull-preview` and resubmit |
         | `DISPOSITION_REQUIRED` | a `claim-orphaned` entry has no decision — the only kind that can raise it. (A live `replace` substitute whose superseded line upstream keeps is `claim-retained` and never raises it.) The detail names the entry's `entryId` and label. It always names an entry the committer can see: a commit with an entry on a line they cannot see is refused `403 HIDDEN_CONTENT` first | supply one for every required entry |
         | `NOT_RELEASED` / `CANDIDATE_NOT_NEWER` | revalidated at commit time and no longer qualifies | pick another candidate |
+        | `FREEZE_NOT_READY` | the freeze of the candidate or of the accepted release is not complete (see [Freezes](#section/Freezes)) | re-run `pull-preview`, which builds it |
         | `CONCURRENT_WRITE` | another transaction — a delta batch or another commit — held the branch's write lock for the whole wait (about 10 seconds); the server does not retry | send the same request again |
       content:
         application/json:
@@ -5513,6 +5847,7 @@ components:
         | `REVISION_CHOICE_REQUIRED` | *commit only* — a `convert-to-native` decision carried neither or both of `childItemRevisionId` and `trackChildRevision: true` |
         | `REVISION_ITEM_MISMATCH` | *commit only* — a `convert-to-native` decision's `childItemRevisionId` is not a revision of the row's child item |
         | `UNSUPPORTED_CI_TYPE` | the branch's stored rows cannot be read (see `StructureUnprocessable`) |
+        | `FREEZE_UNREADABLE` | a stored freeze cannot be read (see `StructureUnprocessable`) |
 
         `AMBIGUOUS_CORRELATION` is raised in three shapes. Which remedy applies depends on the
         shape, and the message's detail names the edges involved:
@@ -5562,8 +5897,10 @@ components:
         | code | Cause |
         |---|---|
         | `NOT_RELEASED` | `rightKind=ebom` names a revision that is not Released, or is Cancelled, Expired, or carries no release date |
+        | `FREEZE_NOT_READY` | a freeze that either side is read from is being built, failed or is missing; `freeze` says which (see [Freezes](#section/Freezes)) |
+        | `STALE_REVISION` | a `cursor` names a release's freeze that has since been deleted; start the comparison again |
 
-        The same four-part test a Site BOM's creation and a pull both apply, and a 409 for the same
+        `NOT_RELEASED` is the same four-part test a Site BOM's creation and a pull both apply, and a 409 for the same
         reason: releasing the revision makes the identical request succeed. A Draft revision never
         appears at any timepoint and has no release date to pin a walk to, so there is nothing to
         compare against.
@@ -5586,6 +5923,7 @@ components:
         | `AMBIGUOUS_CORRELATION` | the correlation join cannot tell which member on one side corresponds to which on the other. The same three shapes as on the pull (see `PullUnprocessable`): two edges on one side sharing a key **and** a parent revision, edges at one key left on both sides under different parent revisions with more than one on a side, or two or more edges at one key left unpaired on one side. A comparison reports every one-sided member on a side as one kind, so for the third shape any two members count — a substitute beside a line of the same child that the other side lacks refuses whether that line is claimed or not — and excluding the substitute clears it, since tombstones are not members. A fourth shape is the comparison's alone: two entries it would publish carry one `entryId` — two pairs at one key reported as the same kind, both `member-differs` or (with `includeUnchanged=true`) both `member-unchanged`. That happens when both configurations hold a substitute beside a line of the same child, or a claimed line beside a local `add` of the same child, and either both rows changed (two `member-differs`) or neither did and `includeUnchanged=true` (two `member-unchanged`). With one row changed, or with neither changed and `includeUnchanged` off, the comparison completes. Removing or reverting one of the branch's changes at that position clears it. Known gap: when the two sides' root items differ (`COMPARE_ROOTS_DIFFER`) the comparison runs no join and this check does not apply, so two members at one key on one side — such a substitute and its line, say — are published as two `member-removed` (or `member-added`) entries under one `entryId` rather than refused. On a baseline side no branch edit clears any of these: a baseline cannot be edited. One parent item rendering at two revisions is not one of them |
         | `CYCLE_DETECTED` | a cycle in the eBOM beneath either side's root, so that side cannot be resolved at all |
         | `UNSUPPORTED_CI_TYPE` | a branch or baseline side's stored rows cannot be read (see `StructureUnprocessable`) |
+        | `FREEZE_UNREADABLE` | a freeze that either side is read from cannot be read (see `StructureUnprocessable`) |
 
         Both sides are resolved, so either can raise any of these codes. `AMBIGUOUS_CORRELATION`'s detail
         names the offending side in the **comparison's** own vocabulary — `left side`,
@@ -6795,6 +7133,32 @@ components:
         code: CONCURRENT_WRITE
         message: 'Another change to this branch is in progress. Wait a moment and send the request again. (another transaction is writing branch a1Bg8000000AbCdEAK)'
 
+    FreezeBuilding:
+      summary: The release is still being frozen
+      value:
+        code: FREEZE_NOT_READY
+        message: 'What this needs has not been frozen yet. If it is still being frozen, wait a moment and try again.'
+        freeze:
+          freezeId: a1Hg8000000AbFzEAK
+          state: building
+          jobId: '707g8000000AbJbAAK'
+          error: null
+          frozenAt: null
+          canDelete: null
+
+    FreezeFailed:
+      summary: The release could not be frozen — send `retryFreeze=true` to try again
+      value:
+        code: FREEZE_NOT_READY
+        message: 'What this needs has not been frozen yet. If it is still being frozen, wait a moment and try again.'
+        freeze:
+          freezeId: a1Hg8000000AbFzEAK
+          state: failed
+          jobId: null
+          error: 'The content kept changing while it was being frozen. Try again when nobody is editing it.'
+          frozenAt: null
+          canDelete: null
+
     DeltaBatchUnknownOp:
       value:
         code: INVALID_REQUEST
@@ -7241,7 +7605,14 @@ components:
           limit: 200
           hasMore: false
           nextCursor: null
-        previewId: 'pv2.Xk3q9fA2c41ab7e0'
+        freeze:
+          freezeId: a1Hg8000000AbG2EAK
+          state: complete
+          jobId: null
+          error: null
+          frozenAt: '2026-04-03T08:20:44.000Z'
+          canDelete: true
+        previewId: 'pv3.Xk3q9fA2c41ab7e0'
         diffFingerprint: 'sha256:9f2c41ab7e08d3b6'
         generatedAt: '2026-04-05T17:22:03.518Z'
 
@@ -7413,7 +7784,14 @@ components:
           limit: 200
           hasMore: false
           nextCursor: null
-        previewId: 'pv2.Rm7t2Lq8b1a83f56'
+        freeze:
+          freezeId: a1Hg8000000AbG2EAK
+          state: complete
+          jobId: null
+          error: null
+          frozenAt: '2026-04-03T08:20:44.000Z'
+          canDelete: true
+        previewId: 'pv3.Rm7t2Lq8b1a83f56'
         diffFingerprint: 'sha256:4c0d9e72b1a83f56'
         generatedAt: '2026-04-05T17:22:03.518Z'
 
@@ -7611,7 +7989,14 @@ components:
           limit: 200
           hasMore: false
           nextCursor: null
-        previewId: 'pv2.Pf5d0Kw3e04d267a'
+        freeze:
+          freezeId: a1Hg8000000AbG2EAK
+          state: complete
+          jobId: null
+          error: null
+          frozenAt: '2026-04-03T08:20:44.000Z'
+          canDelete: true
+        previewId: 'pv3.Pf5d0Kw3e04d267a'
         diffFingerprint: 'sha256:b5e81c3a9f04d267'
         generatedAt: '2026-04-05T17:22:03.518Z'
 
@@ -7647,7 +8032,8 @@ components:
           limit: 200
           hasMore: false
           nextCursor: null
-        previewId: 'pv2.Nc0v4Hs90000000a'
+        freeze: null
+        previewId: 'pv3.Nc0v4Hs90000000a'
         diffFingerprint: 'sha256:0000000000000000'
         generatedAt: '2026-04-06T08:00:00.000Z'
 
@@ -7727,7 +8113,14 @@ components:
           limit: 2
           hasMore: true
           nextCursor: 'c3.ZjQ4ODBjNmIzZTFhOWQ3NXwy'
-        previewId: 'pv2.Xk3q9fA2c41ab7e0'
+        freeze:
+          freezeId: a1Hg8000000AbG2EAK
+          state: complete
+          jobId: null
+          error: null
+          frozenAt: '2026-04-03T08:20:44.000Z'
+          canDelete: true
+        previewId: 'pv3.Xk3q9fA2c41ab7e0'
         diffFingerprint: 'sha256:9f2c41ab7e08d3b6'
         generatedAt: '2026-04-05T17:22:03.518Z'
 
@@ -7879,10 +8272,17 @@ components:
           rootRevisionId: a0Ag8000000Ab02EAC
           rootRevisionLabel: rev-2
           rootItemRedacted: false
-          # One clock, twice: a raw eBOM walk has no acceptance pinning it, so its traversal clock
-          # IS its T_R — here the release date of rev-2, since no rightAsOf was sent.
+          # One clock, twice: the time a release was frozen at IS its T_R — here the release date
+          # of rev-2.
           asOf: '2026-04-02T00:00:00.000Z'
           sourceTimePoint: '2026-04-02T00:00:00.000Z'
+          freeze:
+            freezeId: a1Hg8000000AbG2EAK
+            state: complete
+            jobId: null
+            error: null
+            frozenAt: '2026-04-03T08:20:44.000Z'
+            canDelete: null
         identical: false
         summary:
           total: 4
