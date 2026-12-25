@@ -584,7 +584,8 @@ paths:
             `freeze.jobId` has ended.
 
             `CONCURRENT_WRITE` — the freeze was locked for another reason, or was deleted at that
-            moment. Nothing was created. Send the same request again.
+            moment, or another request holds the autonumber that names the Site BOM. Nothing was
+            created. Send the same request again.
           content:
             application/json:
               schema: { $ref: '#/components/schemas/RestError' }
