@@ -161,6 +161,7 @@ info:
     |---|---|---|
     | `Propel_Configuration_Management` | Every `/site-bom` path, read or write | `403 FORBIDDEN`, before anything is read |
     | `Propel_Configuration_Management_Edit` | Creating a Site BOM, a delta batch, a pull preview, a pull commit and a baseline cut | `403 FORBIDDEN` whose message carries *"You do not have permission to change configurations…"*, refused before the request body is read |
+    | `Admin_Settings`, in the Propel Administrator permission set, beside the two above | [Repairing a freeze](#operation/rebuildFreeze) and reading what became of it | `403 FORBIDDEN`, refused before the request body is read |
 
     A pull preview is gated like the pull commit it prepares. A comparison is a read and needs only
     the use permission.
@@ -278,7 +279,7 @@ info:
 
     - **Base lines show the release as it was frozen.** A later correction to the released eBOM, an
       unrelease, a cancellation or an expiry changes no Site BOM. A Site BOM takes corrected
-      content only by pulling a newer release.
+      content only by pulling a newer release, or a later freeze of the same one (below).
     - **Display data is current.** Item numbers, names, descriptions and revision labels are read
       live.
     - **Formulas.** A formula over the line's own fields shows the result it had when the release
@@ -308,6 +309,11 @@ info:
 
     `422 FREEZE_UNREADABLE` means that the stored copy is damaged, or was written by a later version
     than this one. Retrying does not help; contact your administrator.
+
+    **When a freeze is wrong.** A complete freeze never changes, so a wrong or damaged one is
+    [repaired](#operation/rebuildFreeze) by a second freeze of the same release. Everything new on
+    the release waits for the second one and then uses it. A Site BOM that is on the first keeps it
+    until it accepts the second by an ordinary [pull](#tag/Pull).
 
     A freeze that nothing uses can be [deleted](#operation/deleteFreeze), so that its release is
     frozen again when it is next needed.
@@ -426,7 +432,8 @@ tags:
   - name: Freezes
     description: |
       The immutable copies of released eBOM revisions that Site BOMs read. Freezes are made when
-      they are needed; the one operation here deletes a freeze that nothing uses.
+      they are needed; the operations here delete a freeze that nothing uses, and repair one that is
+      wrong.
   - name: Comparison
     description: |
       Answering "how do these two configurations differ?" for any pair drawn from branch, baseline,
@@ -2112,6 +2119,15 @@ paths:
         released root revision, this returns `200` with `hasChanges: false` and an empty `entries`
         array — correct for a read, where a write would throw.
 
+        **The same release, frozen again.** When the branch's own release has a later complete
+        [freeze](#section/Freezes), made to [repair](#operation/rebuildFreeze) the one the branch
+        accepted, the pull is from the first to the second. It is the default when no newer release
+        exists; when one does, name the current release in `candidateRootRevisionId`. Both versions
+        then have the same `rootItemRevisionId` and another `freezeId`, and
+        `candidateSourceVersion.freezeReason` says why. This pull alone compares every line field,
+        and names those that differ in `differingFields`. It can be committed even when only the
+        `source-version-advance` entry is there.
+
         ## The correlation key — why a pull doesn't orphan every claim on every release
 
         The two traversals are correlated on the BOM line's **`(Parent_Item__c, Item__c,
@@ -3093,7 +3109,7 @@ paths:
         - No acceptance names it, past ones included. The history of a Site BOM and its baselines
           still read it.
         - No job is building it. A freeze whose build failed can be deleted.
-        - It is not a complete freeze that replaced an older one of the same release.
+        - It was not made to replace an older one of the same release, whatever its state.
 
         ## Access
 
@@ -3124,6 +3140,101 @@ paths:
                   value:
                     code: FREEZE_IN_USE
                     message: 'This freeze cannot be deleted while something uses it, while it is being built, or while it replaces an older one.'
+        '500': { $ref: '#/components/responses/InternalError' }
+
+  /site-bom/branches/{branchId}/freeze-rebuild:
+    post:
+      tags: [Freezes]
+      operationId: rebuildFreeze
+      summary: Repair a wrong freeze of a release
+      description: |
+        Makes a second [freeze](#section/Freezes) of the release that the Site BOM is on, because the
+        one it accepted is wrong or damaged. Meant for an administrator who is working with Propel
+        Support.
+
+        The second freeze is read from today's eBOM, at the first one's own release date, so
+        corrections made to the release since then are in it too. The first one is not changed, and
+        neither is any Site BOM: each moves to the second by an ordinary [pull](#tag/Pull). While the
+        second is being built, creating a Site BOM on the release, pulling to it and comparing with
+        it wait for it.
+
+        The answer is always `202`, and a background job does the work. Ask
+        [what became of it](#operation/getFreezeRebuild) with the `freezeId` of the answer. If the
+        first freeze turns out to be sound and to hold the same, the second is removed again.
+
+        A repeated request joins the rebuild that is under way. One that failed is started again.
+
+        ## Access
+
+        Requires `Admin_Settings` and both configuration management custom permissions (see
+        [Permissions](#section/Permissions)), and edit access to the branch.
+      parameters:
+        - $ref: '#/components/parameters/BranchId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/FreezeRebuildRequest' }
+            example:
+              reason: 'The first copy lacked the notes of three lines.'
+      responses:
+        '202':
+          description: The state of the second freeze.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/FreezeState' }
+        '400':
+          description: '`INVALID_REQUEST` — `reason` is blank or longer than 4,000 characters, or the body cannot be read.'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/RestError' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404':
+          description: '`NOT_FOUND` — the path id names no branch the caller can see.'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/RestError' }
+        '409':
+          description: |
+            `STALE_REVISION` — a later freeze of the release is complete already, so pull it; or
+            `freezeId` names a freeze that is gone or of another release.
+
+            `FREEZE_NOT_READY` — the freeze to replace is not complete itself, or the Site BOM
+            accepted its release before freezes existed.
+
+            `CONCURRENT_WRITE` — another transaction holds the freeze. Send the same request again.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/RestError' }
+        '500': { $ref: '#/components/responses/InternalError' }
+    get:
+      tags: [Freezes]
+      operationId: getFreezeRebuild
+      summary: What became of a freeze repair
+      description: |
+        The state of the freeze that [the repair](#operation/rebuildFreeze) made. `unchanged` means
+        that there was nothing to repair, and that the second freeze was removed.
+
+        Requires the same access as the repair.
+      parameters:
+        - $ref: '#/components/parameters/BranchId'
+        - name: freezeId
+          in: query
+          required: true
+          description: The `freezeId` that the repair answered.
+          schema: { $ref: '#/components/schemas/SalesforceId' }
+      responses:
+        '200':
+          description: The state of the second freeze.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/FreezeState' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404':
+          description: '`NOT_FOUND` — the path id names no branch the caller can see, or `freezeId` names no freeze that was made to repair this release.'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/RestError' }
         '500': { $ref: '#/components/responses/InternalError' }
 
 # ======================================================================== components
@@ -3537,6 +3648,21 @@ components:
 
     # -------------------------------------------------- freezes
 
+    FreezeRebuildRequest:
+      type: object
+      required: [reason]
+      properties:
+        reason:
+          type: string
+          minLength: 1
+          maxLength: 4000
+          description: |
+            Why the release is frozen again. Everyone who opens the pull to the second freeze can
+            read it, so name no part, supplier or person in it.
+        freezeId:
+          oneOf: [{ $ref: '#/components/schemas/SalesforceId' }, { type: 'null' }]
+          description: The freeze that is wrong. Without it, the one that the Site BOM has accepted.
+
     FreezeState:
       type: object
       description: |
@@ -3549,11 +3675,13 @@ components:
           description: The freeze. Null when `state` is `missing`.
         state:
           type: string
-          enum: [building, complete, failed, missing]
+          enum: [building, complete, failed, missing, unchanged]
           description: |
             `building` — not readable yet. `complete` — readable, and it never changes again.
             `failed` — the build ended with an error, and restarts only when a request asks for it.
             `missing` — the acceptance names no freeze, because it was made before freezes existed.
+            `unchanged` — answered only by [the outcome of a repair](#operation/getFreezeRebuild):
+            the first freeze was right, and this one was removed.
         jobId:
           oneOf: [{ type: string }, { type: 'null' }]
           description: |
@@ -3938,7 +4066,7 @@ components:
       properties:
         warningCode:
           type: string
-          enum: [MIXED_REVISION, BASELINE_COUNT_DRIFT, BASELINE_PROVENANCE_DRIFT, NESTED_CYCLE_PRUNED, PINNED_SUBTREE_HIDES_EDITS, MEMBER_ADD_COLLISION, COMPARE_ROOTS_DIFFER, BASELINE_PIN_DRIFT, STORED_REVISION_RETIRED, REDLINE_AMBIGUOUS]
+          enum: [MIXED_REVISION, BASELINE_COUNT_DRIFT, BASELINE_PROVENANCE_DRIFT, NESTED_CYCLE_PRUNED, PINNED_SUBTREE_HIDES_EDITS, MEMBER_ADD_COLLISION, COMPARE_ROOTS_DIFFER, BASELINE_PIN_DRIFT, STORED_REVISION_RETIRED, REDLINE_AMBIGUOUS, FREEZE_UNREADABLE]
           description: |
             The complete vocabulary.
 
@@ -4017,6 +4145,10 @@ components:
               warning per such row, carrying its `rowKey`. The
               [comparison](#operation/compareBranch) of the same pair answers
               `422 AMBIGUOUS_CORRELATION` and its remedies apply. Tree reads with `compare` only.
+            - `FREEZE_UNREADABLE` — on a pull preview to a later freeze of the branch's own release:
+              the accepted freeze cannot be read, so the preview cannot list which lines differ. The
+              pull can be committed, and is the way off that freeze. It names no item. Everywhere
+              else an unreadable freeze is the error of the same name.
         message:
           type: string
           description: Human-readable, from a Custom Label. Translated; never parse it.
@@ -4794,6 +4926,19 @@ components:
         acceptedAt:
           oneOf: [{ type: string, format: date-time }, { type: 'null' }]
           description: Wall-clock moment the acceptance was committed, kept distinct from `resolutionTimestamp`. Null on `candidateSourceVersion`.
+        freezeId:
+          oneOf: [{ $ref: '#/components/schemas/SalesforceId' }, { type: 'null' }]
+          description: |
+            The [freeze](#section/Freezes) this version is read from. Two versions with one
+            `rootItemRevisionId` and two freezes are one release that was frozen again.
+        frozenAt:
+          oneOf: [{ type: string, format: date-time }, { type: 'null' }]
+          description: When that freeze was completed.
+        freezeReason:
+          oneOf: [{ type: string }, { type: 'null' }]
+          description: |
+            Why the release was frozen again, as the administrator who did it wrote it. Only on
+            `candidateSourceVersion`, and only when it is the release the branch is on already.
 
     DiffSummary:
       type: object
@@ -4896,6 +5041,13 @@ components:
             `diffFingerprint`, and it changes no `kind`, `decision` or `availableActions` and
             refuses no commit.
           examples: [false]
+        differingFields:
+          oneOf: [{ type: array, items: { type: string } }, { type: 'null' }]
+          description: |
+            What differs, on a `member-version-advance` entry of a pull to a later freeze of the
+            branch's own release; null on every other entry. `quantity`, `findNumber` and
+            `childRevision` go by those names, any other line field by its API name. It names only
+            fields the caller can read, so it can be empty, with `hasHiddenDifferences: true`.
         message:
           type: string
           description: Human-readable, already-localized summary. Never parse it — switch on `kind`.
