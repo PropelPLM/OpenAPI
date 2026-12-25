@@ -183,7 +183,7 @@
             }
           },
           "409": {
-            "description": "`NOT_RELEASED` — the root revision is unreleased, Cancelled, Expired, or has no release\ndate, so there is no T_R to stamp.\n\n`FREEZE_NOT_READY` — the release's freeze is being built by another request, and its\nlock could not be had. Nothing was created. Send the same request again when\n`freeze.jobId` has ended.\n\n`CONCURRENT_WRITE` — the freeze was locked for another reason, or was deleted at that\nmoment. Nothing was created. Send the same request again.\n",
+            "description": "`NOT_RELEASED` — the root revision is unreleased, Cancelled, Expired, or has no release\ndate, so there is no T_R to stamp.\n\n`FREEZE_NOT_READY` — the release's freeze is being built by another request, and its\nlock could not be had. Nothing was created. Send the same request again when\n`freeze.jobId` has ended.\n\n`CONCURRENT_WRITE` — the freeze was locked for another reason, or was deleted at that\nmoment, or another request holds the autonumber that names the Site BOM. Nothing was\ncreated. Send the same request again.\n",
             "content": {
               "application/json": {
                 "schema": {
